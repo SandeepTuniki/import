@@ -237,17 +237,17 @@ fi
 
 SNAPSHOT_GCS_PREFIX="${GCS_BASE_PREFIX}/${SNAPSHOT_ID}"
 if [ -n "${TABLES}" ]; then
-  launch_export_job "custom" "n2-standard-8" "64" "${RESOLVED_TABLES}" ""
+  launch_export_job "custom" "n2-standard-4" "32" "${RESOLVED_TABLES}" ""
 else
   if [ -z "${EXCLUDE_TABLES}" ] || ! csv_contains_ci "Observation" "${EXCLUDE_TABLES}"; then
-    launch_export_job "observation" "n2-standard-16" "128" "Observation" ""
+    launch_export_job "observation" "n2-standard-4" "90" "Observation" ""
   fi
   if [ -z "${EXCLUDE_TABLES}" ] || ! csv_contains_ci "TimeSeries" "${EXCLUDE_TABLES}"; then
-    launch_export_job "timeseries" "n2-standard-8" "64" "TimeSeries" ""
+    launch_export_job "timeseries" "n2-standard-4" "32" "TimeSeries" ""
   fi
   EXTRA_EXCL="$(filter_csv_tables "${EXCLUDE_TABLES}" "Observation,TimeSeries")"
   TIER3_EXCL="Observation,TimeSeries${EXTRA_EXCL:+,${EXTRA_EXCL}}"
-  launch_export_job "other" "n2-standard-8" "32" "" "${TIER3_EXCL}"
+  launch_export_job "other" "n2-standard-4" "16" "" "${TIER3_EXCL}"
 fi
 
 DESCRIBE_FAILURES=0
