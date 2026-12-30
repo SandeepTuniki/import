@@ -248,7 +248,12 @@ public final class BigQuerySnapshotLoader {
       }
       if (!storageClient.exists(summaryUri)) {
         throw new IllegalStateException(
-            "Missing _EXPORT_SUMMARY.json for " + tableName + ": " + summaryUri);
+            "Missing "
+                + TableExportSummary.SUMMARY_FILENAME
+                + " for "
+                + tableName
+                + ": "
+                + summaryUri);
       }
       TableExportSummary summary = TableExportSummary.parse(storageClient.readUtf8(summaryUri));
       if (!tableName.equals(summary.tableName())) {

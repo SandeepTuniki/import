@@ -158,7 +158,7 @@ public class BigQuerySnapshotLoaderTest {
                 IllegalStateException.class,
                 () -> new BigQuerySnapshotLoader(missingSummary, bq).loadAndPublish(config))
             .getMessage()
-            .contains("_EXPORT_SUMMARY.json"));
+            .contains("_TABLE_EXPORT_SUMMARY.json"));
 
     FakeStorageClient badShardCount = new FakeStorageClient();
     addRawTableExport(

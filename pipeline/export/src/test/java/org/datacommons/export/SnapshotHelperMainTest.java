@@ -260,7 +260,7 @@ public class SnapshotHelperMainTest {
         Map.of(
             PREFIX + "/tables/Node/_SUCCESS",
             "",
-            PREFIX + "/tables/Node/_EXPORT_SUMMARY.json",
+            PREFIX + "/tables/Node/" + TableExportSummary.SUMMARY_FILENAME,
             TableExportSummary.objectMapper().writeValueAsString(node));
     return new SnapshotStorageClient() {
       @Override
