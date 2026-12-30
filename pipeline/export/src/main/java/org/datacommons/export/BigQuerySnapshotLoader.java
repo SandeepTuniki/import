@@ -14,37 +14,16 @@
 
 package org.datacommons.export;
 
-import com.google.cloud.bigquery.BigQuery;
-import com.google.cloud.bigquery.BigQueryException;
-import com.google.cloud.bigquery.Dataset;
-import com.google.cloud.bigquery.DatasetId;
-import com.google.cloud.bigquery.DatasetInfo;
-import com.google.cloud.bigquery.FormatOptions;
-import com.google.cloud.bigquery.Job;
-import com.google.cloud.bigquery.JobId;
-import com.google.cloud.bigquery.JobInfo;
-import com.google.cloud.bigquery.JobStatistics;
-import com.google.cloud.bigquery.LoadJobConfiguration;
-import com.google.cloud.bigquery.Table;
-import com.google.cloud.bigquery.TableId;
-import com.google.cloud.bigquery.TableInfo;
-import com.google.cloud.bigquery.ViewDefinition;
-import com.google.cloud.storage.Blob;
-import com.google.cloud.storage.BlobId;
-import com.google.cloud.storage.BlobInfo;
-import com.google.cloud.storage.Storage;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.regex.Pattern;
+import org.datacommons.export.BigQueryClient.LoadResult;
 import org.datacommons.export.SnapshotSummary.TableEntry;
 import org.datacommons.export.TableExportSummary.ShardEntry;
 import org.slf4j.Logger;
@@ -61,38 +40,9 @@ public final class BigQuerySnapshotLoader {
 
   public static final String DEFAULT_BQ_LOCATION = "US";
   static final int MAX_CONCURRENT_LOADS = 8;
-  static final int MAX_SOURCE_URIS_PER_LOAD_JOB = 10_000;
   private static final Pattern PROJECT_ID_PATTERN =
       Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._:-]*$");
   private static final Pattern IDENTIFIER_PATTERN = Pattern.compile("^[A-Za-z0-9_]+$");
-
-  /** Minimal GCS boundary for listing table directories, checking markers, and JSON I/O. */
-  public interface SnapshotStorageClient {
-    List<String> listSubdirectories(String gcsPrefix);
-
-    boolean exists(String gcsUri);
-
-    String readUtf8(String gcsUri) throws IOException;
-
-    void writeUtf8(String gcsUri, String contentType, String content) throws IOException;
-  }
-
-  /** Minimal BigQuery boundary for datasets, Avro load jobs, row counts, and views. */
-  public interface BigQueryClient {
-    void ensureDataset(String projectId, String datasetId, String location);
-
-    LoadResult loadAvroTable(
-        String projectId, String datasetId, String tableName, String location, List<String> uris)
-        throws InterruptedException;
-
-    long getTableRowCount(String projectId, String datasetId, String tableName);
-
-    void createOrReplaceView(
-        String projectId, String datasetId, String viewName, String standardSqlQuery);
-  }
-
-  /** Outcome returned by a single BigQuery Avro load (or chunked load sequence). */
-  public record LoadResult(long outputRows, long badRecords, String jobId) {}
 
   /** Loader configuration for one snapshot publication run. */
   public record Config(
@@ -106,8 +56,8 @@ public final class BigQuerySnapshotLoader {
       boolean skipPublish) {
 
     public Config {
-      srcGcsPrefix = stripTrailingSlashes(requireNonBlank("srcGcsPrefix", srcGcsPrefix));
-      parseGcsUri(srcGcsPrefix, false);
+      srcGcsPrefix = GcsClient.stripTrailingSlashes(requireNonBlank("srcGcsPrefix", srcGcsPrefix));
+      GcsClient.validateGcsUri(srcGcsPrefix, false);
       snapshotId = requireMatch("snapshotId", snapshotId, IDENTIFIER_PATTERN);
       destBqLocation =
           (destBqLocation == null || destBqLocation.isBlank())
@@ -129,12 +79,11 @@ public final class BigQuerySnapshotLoader {
     }
   }
 
-  private final SnapshotStorageClient storageClient;
+  private final GcsClient gcsClient;
   private final BigQueryClient bigQueryClient;
 
-  public BigQuerySnapshotLoader(
-      SnapshotStorageClient storageClient, BigQueryClient bigQueryClient) {
-    this.storageClient = Objects.requireNonNull(storageClient, "storageClient");
+  public BigQuerySnapshotLoader(GcsClient gcsClient, BigQueryClient bigQueryClient) {
+    this.gcsClient = Objects.requireNonNull(gcsClient, "gcsClient");
     this.bigQueryClient = bigQueryClient;
   }
 
@@ -214,7 +163,7 @@ public final class BigQuerySnapshotLoader {
 
     if (!config.skipPublish()) {
       String summaryUri = config.srcGcsPrefix() + "/" + SnapshotSummary.SUMMARY_FILENAME;
-      storageClient.writeUtf8(summaryUri, "application/json", snapshotSummary.toJson() + "\n");
+      gcsClient.writeUtf8(summaryUri, "application/json", snapshotSummary.toJson() + "\n");
       LOG.info("Wrote snapshot summary receipt to {}", summaryUri);
     }
     return snapshotSummary;
@@ -223,7 +172,7 @@ public final class BigQuerySnapshotLoader {
   private List<TableExportSummary> discoverAndValidateExports(Config config) throws IOException {
     List<String> tableNames =
         config.explicitTables().isEmpty()
-            ? storageClient.listSubdirectories(config.srcGcsPrefix() + "/tables/")
+            ? gcsClient.listSubdirectories(config.srcGcsPrefix() + "/tables/")
             : config.explicitTables().stream()
                 .map(String::trim)
                 .filter(s -> !s.isEmpty())
@@ -242,11 +191,11 @@ public final class BigQuerySnapshotLoader {
       String tableDir = ReadAndWriteShardFn.formatTableDir(config.srcGcsPrefix(), tableName);
       String successUri = tableDir + "/" + TableExportSummary.SUCCESS_FILENAME;
       String summaryUri = tableDir + "/" + TableExportSummary.SUMMARY_FILENAME;
-      if (!storageClient.exists(successUri)) {
+      if (!gcsClient.exists(successUri)) {
         throw new IllegalStateException(
             "Missing _SUCCESS marker for " + tableName + ": " + successUri);
       }
-      if (!storageClient.exists(summaryUri)) {
+      if (!gcsClient.exists(summaryUri)) {
         throw new IllegalStateException(
             "Missing "
                 + TableExportSummary.SUMMARY_FILENAME
@@ -255,7 +204,7 @@ public final class BigQuerySnapshotLoader {
                 + ": "
                 + summaryUri);
       }
-      TableExportSummary summary = TableExportSummary.parse(storageClient.readUtf8(summaryUri));
+      TableExportSummary summary = TableExportSummary.parse(gcsClient.readUtf8(summaryUri));
       if (!tableName.equals(summary.tableName())) {
         throw new IllegalStateException(
             "table_name mismatch at "
@@ -404,26 +353,6 @@ public final class BigQuerySnapshotLoader {
     return "SELECT * FROM `" + destBqProjectId + "." + snapshotDataset + "." + tableName + "`";
   }
 
-  static BlobId parseGcsUri(String gcsUri, boolean requireObjectName) {
-    if (gcsUri == null || !gcsUri.startsWith("gs://")) {
-      throw new IllegalArgumentException("Invalid GCS URI: " + gcsUri);
-    }
-    String rest = gcsUri.substring("gs://".length());
-    int slash = rest.indexOf('/');
-    String bucket = slash < 0 ? rest : rest.substring(0, slash);
-    String object = slash < 0 ? "" : rest.substring(slash + 1);
-    if (bucket.isBlank() || (requireObjectName && object.isBlank())) {
-      throw new IllegalArgumentException("Incomplete GCS URI: " + gcsUri);
-    }
-    return BlobId.of(bucket, object);
-  }
-
-  private static String stripTrailingSlashes(String value) {
-    String s = value.trim();
-    while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
-    return s;
-  }
-
   private static String requireNonBlank(String field, String value) {
     if (value == null || value.isBlank()) {
       throw new IllegalArgumentException(field + " must not be blank");
@@ -437,173 +366,5 @@ public final class BigQuerySnapshotLoader {
       throw new IllegalArgumentException("Invalid " + field + ": '" + trimmed + "'");
     }
     return trimmed;
-  }
-
-  /** Production {@link SnapshotStorageClient} backed by Google Cloud Storage. */
-  public static final class GcsSnapshotStorageClient implements SnapshotStorageClient {
-    private final Storage storage;
-
-    public GcsSnapshotStorageClient(Storage storage) {
-      this.storage = Objects.requireNonNull(storage, "storage");
-    }
-
-    @Override
-    public List<String> listSubdirectories(String gcsPrefix) {
-      BlobId parsed = parseGcsUri(gcsPrefix, false);
-      String prefix = parsed.getName();
-      if (!prefix.isEmpty() && !prefix.endsWith("/")) prefix += "/";
-      Set<String> dirs = new TreeSet<>();
-      for (Blob blob :
-          storage
-              .list(
-                  parsed.getBucket(),
-                  Storage.BlobListOption.prefix(prefix),
-                  Storage.BlobListOption.currentDirectory())
-              .iterateAll()) {
-        if (blob.isDirectory() && blob.getName().startsWith(prefix)) {
-          String relative = stripTrailingSlashes(blob.getName().substring(prefix.length()));
-          if (!relative.isEmpty()) dirs.add(relative);
-        }
-      }
-      return List.copyOf(dirs);
-    }
-
-    @Override
-    public boolean exists(String gcsUri) {
-      return storage.get(parseGcsUri(gcsUri, true)) != null;
-    }
-
-    @Override
-    public String readUtf8(String gcsUri) {
-      return new String(storage.readAllBytes(parseGcsUri(gcsUri, true)), StandardCharsets.UTF_8);
-    }
-
-    @Override
-    public void writeUtf8(String gcsUri, String contentType, String content) {
-      BlobInfo info =
-          BlobInfo.newBuilder(parseGcsUri(gcsUri, true)).setContentType(contentType).build();
-      storage.create(info, content.getBytes(StandardCharsets.UTF_8));
-    }
-  }
-
-  /** Production {@link BigQueryClient} backed by Google Cloud BigQuery. */
-  public static final class RealBigQueryClient implements BigQueryClient {
-    private final BigQuery bigQuery;
-
-    public RealBigQueryClient(BigQuery bigQuery) {
-      this.bigQuery = Objects.requireNonNull(bigQuery, "bigQuery");
-    }
-
-    @Override
-    public void ensureDataset(String projectId, String datasetId, String location) {
-      DatasetId id = DatasetId.of(projectId, datasetId);
-      Dataset existing = bigQuery.getDataset(id);
-      if (existing != null) {
-        verifyDatasetLocation(existing, projectId, datasetId, location);
-        return;
-      }
-      try {
-        bigQuery.create(DatasetInfo.newBuilder(id).setLocation(location).build());
-      } catch (BigQueryException e) {
-        if (e.getCode() != 409) throw e;
-        Dataset raced = bigQuery.getDataset(id);
-        if (raced != null) {
-          verifyDatasetLocation(raced, projectId, datasetId, location);
-        }
-      }
-    }
-
-    private static void verifyDatasetLocation(
-        Dataset dataset, String projectId, String datasetId, String expectedLocation) {
-      if (dataset.getLocation() != null
-          && !dataset.getLocation().equalsIgnoreCase(expectedLocation)) {
-        throw new IllegalStateException(
-            "Dataset "
-                + projectId
-                + "."
-                + datasetId
-                + " exists in "
-                + dataset.getLocation()
-                + ", expected "
-                + expectedLocation);
-      }
-    }
-
-    @Override
-    public LoadResult loadAvroTable(
-        String projectId, String datasetId, String tableName, String location, List<String> uris)
-        throws InterruptedException {
-      if (uris == null || uris.isEmpty()) {
-        throw new IllegalArgumentException("sourceUris must not be empty for table " + tableName);
-      }
-      TableId dest = TableId.of(projectId, datasetId, tableName);
-      long totalOutputRows = 0L;
-      long totalBadRecords = 0L;
-      List<String> jobIds = new ArrayList<>();
-
-      for (int start = 0; start < uris.size(); start += MAX_SOURCE_URIS_PER_LOAD_JOB) {
-        List<String> batch =
-            uris.subList(start, Math.min(start + MAX_SOURCE_URIS_PER_LOAD_JOB, uris.size()));
-        JobInfo.WriteDisposition writeDisposition =
-            start == 0
-                ? JobInfo.WriteDisposition.WRITE_TRUNCATE
-                : JobInfo.WriteDisposition.WRITE_APPEND;
-        LoadJobConfiguration config =
-            LoadJobConfiguration.newBuilder(dest, batch)
-                .setFormatOptions(FormatOptions.avro())
-                .setUseAvroLogicalTypes(true)
-                .setCreateDisposition(JobInfo.CreateDisposition.CREATE_IF_NEEDED)
-                .setWriteDisposition(writeDisposition)
-                .build();
-        JobId jobId =
-            JobId.newBuilder().setProject(projectId).setLocation(location).setRandomJob().build();
-        Job done = bigQuery.create(JobInfo.newBuilder(config).setJobId(jobId).build()).waitFor();
-        if (done == null || (done.getStatus() != null && done.getStatus().getError() != null)) {
-          throw new IllegalStateException(
-              "BigQuery load failed for "
-                  + tableName
-                  + ": "
-                  + (done == null ? "job disappeared" : done.getStatus().getError()));
-        }
-        JobStatistics.LoadStatistics stats = done.getStatistics();
-        totalOutputRows +=
-            stats != null && stats.getOutputRows() != null ? stats.getOutputRows() : 0L;
-        totalBadRecords +=
-            stats != null && stats.getBadRecords() != null ? stats.getBadRecords() : 0L;
-        if (done.getJobId() != null && done.getJobId().getJob() != null) {
-          jobIds.add(done.getJobId().getJob());
-        }
-      }
-      return new LoadResult(totalOutputRows, totalBadRecords, String.join(",", jobIds));
-    }
-
-    @Override
-    public long getTableRowCount(String projectId, String datasetId, String tableName) {
-      Table table = bigQuery.getTable(TableId.of(projectId, datasetId, tableName));
-      if (table == null || table.getNumRows() == null) {
-        throw new IllegalStateException(
-            "BigQuery table or numRows missing for "
-                + projectId
-                + "."
-                + datasetId
-                + "."
-                + tableName);
-      }
-      return table.getNumRows().longValueExact();
-    }
-
-    @Override
-    public void createOrReplaceView(
-        String projectId, String datasetId, String viewName, String standardSqlQuery) {
-      TableId viewId = TableId.of(projectId, datasetId, viewName);
-      TableInfo viewInfo =
-          TableInfo.of(
-              viewId, ViewDefinition.newBuilder(standardSqlQuery).setUseLegacySql(false).build());
-      if (bigQuery.getTable(viewId) != null) {
-        bigQuery.update(viewInfo);
-      } else {
-        bigQuery.create(viewInfo);
-      }
-    }
   }
 }

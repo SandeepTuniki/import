@@ -14,11 +14,9 @@
 
 package org.datacommons.export;
 
-import com.google.cloud.bigquery.BigQueryOptions;
 import com.google.cloud.spanner.SessionPoolOptions;
 import com.google.cloud.spanner.Spanner;
 import com.google.cloud.spanner.SpannerOptions;
-import com.google.cloud.storage.StorageOptions;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
@@ -101,15 +99,11 @@ public final class SnapshotHelperMain {
   }
 
   private static BigQuerySnapshotLoader createDefaultLoader(String destBqProjectId) {
-    BigQuerySnapshotLoader.BigQueryClient bqClient =
+    BigQueryClient bqClient =
         (destBqProjectId == null || destBqProjectId.isBlank())
             ? null
-            : new BigQuerySnapshotLoader.RealBigQueryClient(
-                BigQueryOptions.newBuilder().setProjectId(destBqProjectId).build().getService());
-    return new BigQuerySnapshotLoader(
-        new BigQuerySnapshotLoader.GcsSnapshotStorageClient(
-            StorageOptions.getDefaultInstance().getService()),
-        bqClient);
+            : BigQueryClient.forProject(destBqProjectId);
+    return new BigQuerySnapshotLoader(GcsClient.createDefault(), bqClient);
   }
 
   private static String requireNonBlank(String flagName, String value) {

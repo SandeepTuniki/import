@@ -28,9 +28,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
-import org.datacommons.export.BigQuerySnapshotLoader.BigQueryClient;
-import org.datacommons.export.BigQuerySnapshotLoader.LoadResult;
-import org.datacommons.export.BigQuerySnapshotLoader.SnapshotStorageClient;
+import org.datacommons.export.BigQueryClient.LoadResult;
 import org.datacommons.export.SnapshotTimeResolver.Resolution;
 import org.datacommons.export.SnapshotTimeResolver.SpannerState;
 import org.datacommons.export.SpannerClientFactory.SpannerTarget;
@@ -149,7 +147,7 @@ public class SnapshotHelperMainTest {
 
   @Test
   public void loadAndPublish_parsesFlagsDefaultsAndSkipBqLoadOptionalBqArgs() throws Exception {
-    SnapshotStorageClient stubStorage = stubNodeExportStorage();
+    GcsClient stubStorage = stubNodeExportStorage();
     BigQueryClient stubBq =
         new BigQueryClient() {
           @Override
@@ -237,7 +235,7 @@ public class SnapshotHelperMainTest {
     assertTrue(err.toString().contains("destBqDatasetPrefix"));
   }
 
-  private static SnapshotStorageClient stubNodeExportStorage() throws IOException {
+  private static GcsClient stubNodeExportStorage() throws IOException {
     TableExportSummary node =
         new TableExportSummary(
             TableExportSummary.SUMMARY_VERSION,
@@ -262,7 +260,7 @@ public class SnapshotHelperMainTest {
             "",
             PREFIX + "/tables/Node/" + TableExportSummary.SUMMARY_FILENAME,
             TableExportSummary.objectMapper().writeValueAsString(node));
-    return new SnapshotStorageClient() {
+    return new GcsClient() {
       @Override
       public List<String> listSubdirectories(String gcsPrefix) {
         return List.of("Node");

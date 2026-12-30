@@ -53,12 +53,8 @@ import java.util.Map;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.IntStream;
-import org.datacommons.export.BigQuerySnapshotLoader.BigQueryClient;
+import org.datacommons.export.BigQueryClient.LoadResult;
 import org.datacommons.export.BigQuerySnapshotLoader.Config;
-import org.datacommons.export.BigQuerySnapshotLoader.GcsSnapshotStorageClient;
-import org.datacommons.export.BigQuerySnapshotLoader.LoadResult;
-import org.datacommons.export.BigQuerySnapshotLoader.RealBigQueryClient;
-import org.datacommons.export.BigQuerySnapshotLoader.SnapshotStorageClient;
 import org.datacommons.export.TableExportSummary.ColumnEntry;
 import org.datacommons.export.TableExportSummary.ShardEntry;
 import org.junit.Test;
@@ -322,15 +318,15 @@ public class BigQuerySnapshotLoaderTest {
         .thenReturn(page);
     when(page.iterateAll()).thenReturn(List.of(obsDir, strayFile, nodeDir));
 
-    GcsSnapshotStorageClient client = new GcsSnapshotStorageClient(storage);
+    GcsClient client = new GcsClient(storage);
     assertEquals(
         List.of("Node", "Observation"), client.listSubdirectories("gs://bucket/snaps/2026/tables"));
   }
 
   @Test
-  public void realBigQueryClient_ensureDatasetHandles409RaceAndLocationMismatch() {
+  public void bigQueryClient_ensureDatasetHandles409RaceAndLocationMismatch() {
     BigQuery bq = mock(BigQuery.class);
-    RealBigQueryClient client = new RealBigQueryClient(bq);
+    BigQueryClient client = new BigQueryClient(bq);
     DatasetId id = DatasetId.of(BQ_PROJECT, "ds_1");
     Dataset usDataset = mock(Dataset.class);
     when(usDataset.getLocation()).thenReturn("US");
@@ -348,7 +344,7 @@ public class BigQuerySnapshotLoaderTest {
   }
 
   @Test
-  public void realBigQueryClient_loadAvroTableChunksOver10kUrisAndHandlesNullableStats()
+  public void bigQueryClient_loadAvroTableChunksOver10kUrisAndHandlesNullableStats()
       throws Exception {
     BigQuery bq = mock(BigQuery.class);
     Job job1 = mockCompletedLoadJob("job-1", 10_000L, null);
@@ -358,7 +354,7 @@ public class BigQuerySnapshotLoaderTest {
     List<String> uris =
         IntStream.range(0, 10_001).mapToObj(i -> "gs://bucket/part-" + i + ".avro").toList();
     LoadResult result =
-        new RealBigQueryClient(bq).loadAvroTable(BQ_PROJECT, "ds_1", "Observation", "US", uris);
+        new BigQueryClient(bq).loadAvroTable(BQ_PROJECT, "ds_1", "Observation", "US", uris);
 
     assertEquals(10_005L, result.outputRows());
     assertEquals(0L, result.badRecords());
@@ -378,9 +374,9 @@ public class BigQuerySnapshotLoaderTest {
   }
 
   @Test
-  public void realBigQueryClient_rowCountMissingAndViewCreateOrUpdate() {
+  public void bigQueryClient_rowCountMissingAndViewCreateOrUpdate() {
     BigQuery bq = mock(BigQuery.class);
-    RealBigQueryClient client = new RealBigQueryClient(bq);
+    BigQueryClient client = new BigQueryClient(bq);
 
     TableId missingId = TableId.of(BQ_PROJECT, "ds_1", "Missing");
     when(bq.getTable(missingId)).thenReturn(null);
@@ -470,7 +466,7 @@ public class BigQuerySnapshotLoaderTest {
     storage.files.put(dir + "/" + TableExportSummary.SUCCESS_FILENAME, "");
   }
 
-  private static final class FakeStorageClient implements SnapshotStorageClient {
+  private static final class FakeStorageClient extends GcsClient {
     final Map<String, String> files = new LinkedHashMap<>();
 
     @Override
@@ -504,7 +500,7 @@ public class BigQuerySnapshotLoaderTest {
     }
   }
 
-  private static final class FakeBigQueryClient implements BigQueryClient {
+  private static final class FakeBigQueryClient extends BigQueryClient {
     final Map<String, String> datasetLocations = new ConcurrentHashMap<>();
     final Map<String, List<String>> loadedUris = new ConcurrentHashMap<>();
     final Map<String, Long> rowCounts = new ConcurrentHashMap<>();
