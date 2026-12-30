@@ -100,12 +100,12 @@ public final class SnapshotHelperMain {
     }
   }
 
-  private static BigQuerySnapshotLoader createDefaultLoader(String bqProjectId) {
+  private static BigQuerySnapshotLoader createDefaultLoader(String destBqProjectId) {
     BigQuerySnapshotLoader.BigQueryClient bqClient =
-        (bqProjectId == null || bqProjectId.isBlank())
+        (destBqProjectId == null || destBqProjectId.isBlank())
             ? null
             : new BigQuerySnapshotLoader.RealBigQueryClient(
-                BigQueryOptions.newBuilder().setProjectId(bqProjectId).build().getService());
+                BigQueryOptions.newBuilder().setProjectId(destBqProjectId).build().getService());
     return new BigQuerySnapshotLoader(
         new BigQuerySnapshotLoader.GcsSnapshotStorageClient(
             StorageOptions.getDefaultInstance().getService()),
@@ -122,29 +122,28 @@ public final class SnapshotHelperMain {
   @Command(
       name = "pick-time",
       mixinStandardHelpOptions = true,
-      description = "Resolves a consistent snapshot timestamp and table export tier plan.")
+      description = "Resolves a consistent Cloud Spanner snapshot timestamp.")
   static final class PickTimeCommand implements Callable<Integer> {
 
     @ParentCommand private SnapshotHelperMain parent;
 
-    @Option(names = "--spannerProjectId", required = true, description = "Spanner GCP project ID.")
-    String spannerProjectId;
-
-    @Option(names = "--instanceId", required = true, description = "Cloud Spanner instance ID.")
-    String instanceId;
-
-    @Option(names = "--databaseId", required = true, description = "Cloud Spanner database ID.")
-    String databaseId;
+    @Option(
+        names = "--srcSpannerProjectId",
+        required = true,
+        description = "Source GCP project ID hosting the Cloud Spanner instance.")
+    String srcSpannerProjectId;
 
     @Option(
-        names = "--tables",
-        description = "Optional comma-separated list of table names to export.")
-    String tables;
+        names = "--srcSpannerInstanceId",
+        required = true,
+        description = "Source Cloud Spanner instance ID.")
+    String srcSpannerInstanceId;
 
     @Option(
-        names = "--excludeTables",
-        description = "Optional comma-separated list of table names to exclude.")
-    String excludeTables;
+        names = "--srcSpannerDatabaseId",
+        required = true,
+        description = "Source Cloud Spanner database ID.")
+    String srcSpannerDatabaseId;
 
     @Option(
         names = "--snapshotTime",
@@ -172,17 +171,12 @@ public final class SnapshotHelperMain {
     public Integer call() throws IOException {
       SpannerTarget target =
           new SpannerTarget(
-              requireNonBlank("--spannerProjectId", spannerProjectId),
-              requireNonBlank("--instanceId", instanceId),
-              requireNonBlank("--databaseId", databaseId));
+              requireNonBlank("--srcSpannerProjectId", srcSpannerProjectId),
+              requireNonBlank("--srcSpannerInstanceId", srcSpannerInstanceId),
+              requireNonBlank("--srcSpannerDatabaseId", srcSpannerDatabaseId));
       SnapshotTimeResolver.Resolution resolution =
           SnapshotTimeResolver.resolve(
-              parent.spannerStateReader.read(target),
-              snapshotTime,
-              lastSnapshotTime,
-              tables,
-              excludeTables,
-              force);
+              parent.spannerStateReader.read(target), snapshotTime, lastSnapshotTime, force);
       String json = resolution.toJson();
       if (outputFile != null) {
         Path dir = outputFile.toAbsolutePath().getParent();
@@ -206,10 +200,10 @@ public final class SnapshotHelperMain {
     @ParentCommand private SnapshotHelperMain parent;
 
     @Option(
-        names = "--outputPrefix",
+        names = "--srcGcsPrefix",
         required = true,
-        description = "GCS snapshot output prefix (<outputPrefix>/tables/<Table>/).")
-    String outputPrefix;
+        description = "Source GCS snapshot prefix (<srcGcsPrefix>/tables/<Table>/).")
+    String srcGcsPrefix;
 
     @Option(
         names = "--snapshotId",
@@ -218,22 +212,22 @@ public final class SnapshotHelperMain {
     String snapshotId;
 
     @Option(
-        names = "--bqProjectId",
-        description = "BigQuery GCP project ID (required unless --skipBqLoad is set).")
-    String bqProjectId;
+        names = "--destBqProjectId",
+        description = "Destination BigQuery GCP project ID (required unless --skipBqLoad is set).")
+    String destBqProjectId;
 
     @Option(
-        names = "--bqDatasetPrefix",
+        names = "--destBqDatasetPrefix",
         description =
-            "BigQuery dataset prefix (<prefix>_<snapshotId> and <prefix>_latest; required unless"
-                + " --skipBqLoad is set).")
-    String bqDatasetPrefix;
+            "Destination BigQuery dataset prefix (<prefix>_<snapshotId> and <prefix>_latest;"
+                + " required unless --skipBqLoad is set).")
+    String destBqDatasetPrefix;
 
     @Option(
-        names = "--bqLocation",
+        names = "--destBqLocation",
         defaultValue = BigQuerySnapshotLoader.DEFAULT_BQ_LOCATION,
-        description = "BigQuery dataset and load location (default: ${DEFAULT-VALUE}).")
-    String bqLocation;
+        description = "Destination BigQuery dataset and load location (default: ${DEFAULT-VALUE}).")
+    String destBqLocation;
 
     @Option(
         names = "--tables",
@@ -256,15 +250,15 @@ public final class SnapshotHelperMain {
     public Integer call() throws IOException, InterruptedException {
       BigQuerySnapshotLoader.Config config =
           new BigQuerySnapshotLoader.Config(
-              outputPrefix,
+              srcGcsPrefix,
               snapshotId,
-              bqProjectId,
-              bqDatasetPrefix,
-              bqLocation,
+              destBqProjectId,
+              destBqDatasetPrefix,
+              destBqLocation,
               DiscoverTablesFn.parseTableList(tables),
               skipBqLoad,
               skipPublish);
-      String loaderProject = skipBqLoad ? null : config.bqProjectId();
+      String loaderProject = skipBqLoad ? null : config.destBqProjectId();
       SnapshotSummary summary = parent.loaderFactory.apply(loaderProject).loadAndPublish(config);
       parent.out.println(summary.toJson());
       parent.out.flush();

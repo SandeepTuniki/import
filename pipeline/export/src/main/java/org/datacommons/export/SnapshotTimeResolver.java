@@ -30,16 +30,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Objects;
 import org.datacommons.export.SpannerClientFactory.SpannerTarget;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Resolves a consistent Cloud Spanner snapshot timestamp, retention and pending-age guardrails,
- * skip-when-unchanged decision, and export table tier plan.
+ * Resolves a consistent Cloud Spanner snapshot timestamp, retention and pending-age guardrails, and
+ * skip-when-unchanged decision from {@code IngestionLock} and {@code IngestionHistory}.
  */
 public final class SnapshotTimeResolver {
 
@@ -76,43 +74,23 @@ public final class SnapshotTimeResolver {
       Timestamp latestSuccessCompletion,
       Timestamp earliestUncompletedCreation,
       boolean lockHeld,
-      Timestamp lockAcquiredTimestamp,
-      List<String> discoveredTables) {
+      Timestamp lockAcquiredTimestamp) {
 
     public SpannerState {
       Objects.requireNonNull(readTime, "readTime");
-      discoveredTables = discoveredTables == null ? List.of() : List.copyOf(discoveredTables);
     }
   }
 
-  /** Export tables grouped into Dataflow sizing tiers while preserving order. */
-  @JsonIgnoreProperties(ignoreUnknown = true)
-  public record TierPlan(
-      @JsonProperty("observation") List<String> observation,
-      @JsonProperty("time_series") List<String> timeSeries,
-      @JsonProperty("other_tables") List<String> otherTables) {
-
-    public TierPlan {
-      observation = observation == null ? List.of() : List.copyOf(observation);
-      timeSeries = timeSeries == null ? List.of() : List.copyOf(timeSeries);
-      otherTables = otherTables == null ? List.of() : List.copyOf(otherTables);
-    }
-  }
-
-  /** Serializable snapshot resolution output for CLI and workflow consumers. */
+  /** Serializable snapshot timestamp resolution output for CLI and workflow consumers. */
   @JsonIgnoreProperties(ignoreUnknown = true)
   public record Resolution(
       @JsonProperty("status") String status,
       @JsonProperty("snapshot_time_utc") String snapshotTimeUtc,
       @JsonProperty("snapshot_id") String snapshotId,
-      @JsonProperty("tables") List<String> tables,
-      @JsonProperty("tiers") TierPlan tiers,
       @JsonProperty("reason") String reason) {
 
     public Resolution {
       Objects.requireNonNull(status, "status");
-      tables = tables == null ? List.of() : List.copyOf(tables);
-      tiers = tiers == null ? new TierPlan(List.of(), List.of(), List.of()) : tiers;
     }
 
     public String toJson() throws IOException {
@@ -156,19 +134,13 @@ public final class SnapshotTimeResolver {
           latestSuccess,
           earliestUncompleted,
           lockHeld,
-          lockAcquired,
-          TableSpec.discoverTables(txn));
+          lockAcquired);
     }
   }
 
-  /** Resolves snapshot timestamp, validates guardrails, checks for new data, and tiers tables. */
+  /** Resolves snapshot timestamp, validates guardrails, and checks for new data. */
   public static Resolution resolve(
-      SpannerState state,
-      String explicitSnapshotTime,
-      String lastSnapshotTime,
-      String tablesFilter,
-      String excludeTablesFilter,
-      boolean force) {
+      SpannerState state, String explicitSnapshotTime, String lastSnapshotTime, boolean force) {
     Objects.requireNonNull(state, "state");
 
     Timestamp snapshotTs;
@@ -232,49 +204,17 @@ public final class SnapshotTimeResolver {
               STATUS_NO_NEW_DATA,
               snapshotTs.toString(),
               formatSnapshotId(snapshotTs),
-              List.of(),
-              new TierPlan(List.of(), List.of(), List.of()),
               "No new SUCCESS ingestion since last snapshot " + lastTs);
         }
       }
     }
 
-    List<String> candidates = DiscoverTablesFn.parseTableList(tablesFilter);
-    List<String> selected =
-        DiscoverTablesFn.applyExclusions(
-            candidates.isEmpty() ? state.discoveredTables() : candidates,
-            DiscoverTablesFn.parseTableList(excludeTablesFilter));
-    if (selected.isEmpty()) {
-      throw new IllegalStateException("No tables remaining to export after applying filters");
-    }
-
     return new Resolution(
-        STATUS_READY,
-        snapshotTs.toString(),
-        formatSnapshotId(snapshotTs),
-        selected,
-        groupIntoTiers(selected),
-        reason);
+        STATUS_READY, snapshotTs.toString(), formatSnapshotId(snapshotTs), reason);
   }
 
   public static String formatSnapshotId(Timestamp timestamp) {
     return SNAPSHOT_ID_FORMATTER.format(toInstant(Objects.requireNonNull(timestamp, "timestamp")));
-  }
-
-  static TierPlan groupIntoTiers(List<String> tables) {
-    List<String> observation = new ArrayList<>();
-    List<String> timeSeries = new ArrayList<>();
-    List<String> other = new ArrayList<>();
-    for (String table : tables) {
-      if ("Observation".equalsIgnoreCase(table)) {
-        observation.add(table);
-      } else if ("TimeSeries".equalsIgnoreCase(table)) {
-        timeSeries.add(table);
-      } else {
-        other.add(table);
-      }
-    }
-    return new TierPlan(observation, timeSeries, other);
   }
 
   private static boolean isUnsetTimestamp(Timestamp ts) {

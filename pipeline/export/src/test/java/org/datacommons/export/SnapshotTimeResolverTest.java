@@ -54,8 +54,6 @@ public class SnapshotTimeResolverTest {
   private static final Timestamp EARLIEST_VERSION =
       Timestamp.parseTimestamp("2026-12-23T06:00:00Z");
   private static final Timestamp LAST_SUCCESS = Timestamp.parseTimestamp("2026-12-29T18:00:00Z");
-  private static final List<String> DEFAULT_TABLES =
-      List.of("Edge", "Node", "Observation", "TimeSeries", "Triple");
 
   private static SpannerState state(
       Timestamp earliestVersion,
@@ -64,33 +62,18 @@ public class SnapshotTimeResolverTest {
       boolean lockHeld,
       Timestamp lockAcquired) {
     return new SpannerState(
-        READ_TIME,
-        earliestVersion,
-        latestSuccess,
-        earliestUncompleted,
-        lockHeld,
-        lockAcquired,
-        DEFAULT_TABLES);
+        READ_TIME, earliestVersion, latestSuccess, earliestUncompleted, lockHeld, lockAcquired);
   }
 
   @Test
-  public void resolve_idleDatabase_usesReadTimeAndGroupsTiers() {
+  public void resolve_idleDatabase_usesCurrentReadTime() {
     Resolution res =
         SnapshotTimeResolver.resolve(
-            state(EARLIEST_VERSION, LAST_SUCCESS, null, false, null),
-            null,
-            null,
-            null,
-            null,
-            false);
+            state(EARLIEST_VERSION, LAST_SUCCESS, null, false, null), null, null, false);
 
     assertEquals(SnapshotTimeResolver.STATUS_READY, res.status());
     assertEquals("2026-12-30T06:00:00Z", res.snapshotTimeUtc());
     assertEquals("2026_12_30_06_00_00", res.snapshotId());
-    assertEquals(DEFAULT_TABLES, res.tables());
-    assertEquals(List.of("Observation"), res.tiers().observation());
-    assertEquals(List.of("TimeSeries"), res.tiers().timeSeries());
-    assertEquals(List.of("Edge", "Node", "Triple"), res.tiers().otherTables());
   }
 
   @Test
@@ -98,24 +81,14 @@ public class SnapshotTimeResolverTest {
     Timestamp pending = Timestamp.parseTimestamp("2026-12-30T03:15:00Z");
     Resolution pendingRes =
         SnapshotTimeResolver.resolve(
-            state(EARLIEST_VERSION, LAST_SUCCESS, pending, false, null),
-            null,
-            null,
-            null,
-            null,
-            false);
+            state(EARLIEST_VERSION, LAST_SUCCESS, pending, false, null), null, null, false);
     assertEquals("2026-12-30T03:15:00Z", pendingRes.snapshotTimeUtc());
     assertEquals("2026_12_30_03_15_00", pendingRes.snapshotId());
 
     Timestamp rollback = Timestamp.parseTimestamp("2026-12-29T22:30:00Z");
     Resolution rollbackRes =
         SnapshotTimeResolver.resolve(
-            state(EARLIEST_VERSION, LAST_SUCCESS, rollback, false, null),
-            null,
-            null,
-            null,
-            null,
-            false);
+            state(EARLIEST_VERSION, LAST_SUCCESS, rollback, false, null), null, null, false);
     assertEquals("2026-12-29T22:30:00Z", rollbackRes.snapshotTimeUtc());
   }
 
@@ -124,12 +97,7 @@ public class SnapshotTimeResolverTest {
     Timestamp lockOnly = Timestamp.parseTimestamp("2026-12-30T05:50:00Z");
     Resolution lockRes =
         SnapshotTimeResolver.resolve(
-            state(EARLIEST_VERSION, LAST_SUCCESS, null, true, lockOnly),
-            null,
-            null,
-            null,
-            null,
-            false);
+            state(EARLIEST_VERSION, LAST_SUCCESS, null, true, lockOnly), null, null, false);
     assertEquals("2026-12-30T05:50:00Z", lockRes.snapshotTimeUtc());
 
     Timestamp earlierLock = Timestamp.parseTimestamp("2026-12-30T04:00:00Z");
@@ -137,8 +105,6 @@ public class SnapshotTimeResolverTest {
     Resolution minRes =
         SnapshotTimeResolver.resolve(
             state(EARLIEST_VERSION, LAST_SUCCESS, laterPending, true, earlierLock),
-            null,
-            null,
             null,
             null,
             false);
@@ -149,12 +115,7 @@ public class SnapshotTimeResolverTest {
             IllegalStateException.class,
             () ->
                 SnapshotTimeResolver.resolve(
-                    state(EARLIEST_VERSION, LAST_SUCCESS, null, true, null),
-                    null,
-                    null,
-                    null,
-                    null,
-                    false));
+                    state(EARLIEST_VERSION, LAST_SUCCESS, null, true, null), null, null, false));
     assertTrue(nullLockTsErr.getMessage().contains("AcquiredTimestamp"));
   }
 
@@ -169,8 +130,6 @@ public class SnapshotTimeResolverTest {
                     state(tightRetention, LAST_SUCCESS, null, false, null),
                     null,
                     "2026-12-29T18:00:00Z",
-                    null,
-                    null,
                     false));
     assertTrue(tightErr.getMessage().contains("12h"));
 
@@ -182,8 +141,6 @@ public class SnapshotTimeResolverTest {
                     state(Timestamp.ofTimeSecondsAndNanos(0, 0), LAST_SUCCESS, null, false, null),
                     null,
                     null,
-                    null,
-                    null,
                     false));
     assertTrue(epochZeroErr.getMessage().contains("earliest_version_time"));
 
@@ -192,7 +149,7 @@ public class SnapshotTimeResolverTest {
             IllegalStateException.class,
             () ->
                 SnapshotTimeResolver.resolve(
-                    state(null, LAST_SUCCESS, null, false, null), null, null, null, null, false));
+                    state(null, LAST_SUCCESS, null, false, null), null, null, false));
     assertTrue(nullErr.getMessage().contains("earliest_version_time"));
   }
 
@@ -201,12 +158,7 @@ public class SnapshotTimeResolverTest {
     Timestamp thirtyHoursAgo = Timestamp.parseTimestamp("2026-12-29T00:00:00Z");
     Resolution ok =
         SnapshotTimeResolver.resolve(
-            state(EARLIEST_VERSION, LAST_SUCCESS, thirtyHoursAgo, false, null),
-            null,
-            null,
-            null,
-            null,
-            false);
+            state(EARLIEST_VERSION, LAST_SUCCESS, thirtyHoursAgo, false, null), null, null, false);
     assertEquals("2026-12-29T00:00:00Z", ok.snapshotTimeUtc());
 
     // Even when --lastSnapshotTime matches latest SUCCESS, a >48h stuck pending must fail loud.
@@ -219,8 +171,6 @@ public class SnapshotTimeResolverTest {
                     state(EARLIEST_VERSION, LAST_SUCCESS, fiftyHoursAgo, false, null),
                     null,
                     "2026-12-29T18:00:00Z",
-                    null,
-                    null,
                     false));
     assertTrue(err.getMessage().contains("48h"));
   }
@@ -229,15 +179,11 @@ public class SnapshotTimeResolverTest {
   public void resolve_noNewSuccessSinceLastSnapshot_skipsUnlessForced() {
     SpannerState idle = state(EARLIEST_VERSION, LAST_SUCCESS, null, false, null);
 
-    Resolution skipped =
-        SnapshotTimeResolver.resolve(idle, null, "2026-12-29T18:00:00Z", null, null, false);
+    Resolution skipped = SnapshotTimeResolver.resolve(idle, null, "2026-12-29T18:00:00Z", false);
     assertEquals(SnapshotTimeResolver.STATUS_NO_NEW_DATA, skipped.status());
-    assertTrue(skipped.tables().isEmpty());
 
-    Resolution forced =
-        SnapshotTimeResolver.resolve(idle, null, "2026-12-29T18:00:00Z", null, null, true);
+    Resolution forced = SnapshotTimeResolver.resolve(idle, null, "2026-12-29T18:00:00Z", true);
     assertEquals(SnapshotTimeResolver.STATUS_READY, forced.status());
-    assertEquals(DEFAULT_TABLES, forced.tables());
   }
 
   @Test
@@ -246,8 +192,7 @@ public class SnapshotTimeResolverTest {
     SpannerState uninitialized = state(EARLIEST_VERSION, null, null, false, null);
 
     Resolution normalized =
-        SnapshotTimeResolver.resolve(
-            uninitialized, "2026-12-30T10:30:00+05:30", null, null, null, false);
+        SnapshotTimeResolver.resolve(uninitialized, "2026-12-30T10:30:00+05:30", null, false);
     assertEquals("2026-12-30T05:00:00Z", normalized.snapshotTimeUtc());
     assertEquals("2026_12_30_05_00_00", normalized.snapshotId());
 
@@ -256,21 +201,15 @@ public class SnapshotTimeResolverTest {
             state(Timestamp.ofTimeSecondsAndNanos(0, 0), null, null, false, null),
             "2026-12-30T05:00:00Z",
             null,
-            null,
-            null,
             false);
     assertEquals(SnapshotTimeResolver.STATUS_READY, withUnsetRetention.status());
 
     assertThrows(
         IllegalArgumentException.class,
-        () ->
-            SnapshotTimeResolver.resolve(
-                uninitialized, "2026-12-30T06:00:01Z", null, null, null, false));
+        () -> SnapshotTimeResolver.resolve(uninitialized, "2026-12-30T06:00:01Z", null, false));
     assertThrows(
         IllegalStateException.class,
-        () ->
-            SnapshotTimeResolver.resolve(
-                uninitialized, "2026-12-23T10:00:00Z", null, null, null, false));
+        () -> SnapshotTimeResolver.resolve(uninitialized, "2026-12-23T10:00:00Z", null, false));
   }
 
   @Test
@@ -280,12 +219,7 @@ public class SnapshotTimeResolverTest {
             IllegalStateException.class,
             () ->
                 SnapshotTimeResolver.resolve(
-                    state(EARLIEST_VERSION, null, null, false, null),
-                    null,
-                    null,
-                    null,
-                    null,
-                    false));
+                    state(EARLIEST_VERSION, null, null, false, null), null, null, false));
     assertTrue(emptyErr.getMessage().contains("--snapshotTime"));
 
     Timestamp pending = Timestamp.parseTimestamp("2026-12-30T05:00:00Z");
@@ -294,33 +228,8 @@ public class SnapshotTimeResolverTest {
             IllegalStateException.class,
             () ->
                 SnapshotTimeResolver.resolve(
-                    state(EARLIEST_VERSION, null, pending, false, null),
-                    null,
-                    null,
-                    null,
-                    null,
-                    false));
+                    state(EARLIEST_VERSION, null, pending, false, null), null, null, false));
     assertTrue(pendingErr.getMessage().contains("--snapshotTime"));
-  }
-
-  @Test
-  public void resolve_tableFiltersAndExclusions_appliesFiltersAndRejectsEmpty() {
-    SpannerState idle = state(EARLIEST_VERSION, LAST_SUCCESS, null, false, null);
-
-    Resolution excluded =
-        SnapshotTimeResolver.resolve(idle, null, null, null, "Observation,TimeSeries", false);
-    assertEquals(List.of("Edge", "Node", "Triple"), excluded.tables());
-    assertTrue(excluded.tiers().observation().isEmpty());
-    assertTrue(excluded.tiers().timeSeries().isEmpty());
-
-    Resolution explicit =
-        SnapshotTimeResolver.resolve(idle, null, null, "Node,Observation", "node", false);
-    assertEquals(List.of("Observation"), explicit.tables());
-    assertEquals(List.of("Observation"), explicit.tiers().observation());
-
-    assertThrows(
-        IllegalStateException.class,
-        () -> SnapshotTimeResolver.resolve(idle, null, null, "Node", "Node", false));
   }
 
   @Test
@@ -333,7 +242,6 @@ public class SnapshotTimeResolverTest {
     assertEquals(LAST_SUCCESS, missing.latestSuccessCompletion());
     assertFalse(missing.lockHeld());
     assertNull(missing.lockAcquiredTimestamp());
-    assertEquals(List.of("Node", "Observation"), missing.discoveredTables());
 
     SpannerState held =
         readStateWithLockRows(
@@ -420,14 +328,6 @@ public class SnapshotTimeResolverTest {
             ResultSets.forRows(
                 Type.struct(Type.StructField.of("staleness_ts", Type.timestamp())),
                 List.of(Struct.newBuilder().set("staleness_ts").to((Timestamp) null).build())));
-    when(txn.executeQuery(
-            eq(Statement.of(TableSpec.DISCOVER_TABLES_SQL)), any(Options.QueryOption.class)))
-        .thenReturn(
-            ResultSets.forRows(
-                Type.struct(Type.StructField.of("TABLE_NAME", Type.string())),
-                List.of(
-                    Struct.newBuilder().set("TABLE_NAME").to("Node").build(),
-                    Struct.newBuilder().set("TABLE_NAME").to("Observation").build())));
 
     SpannerState result = SnapshotTimeResolver.readSpannerState(spanner, target);
     verify(txn).close();

@@ -96,29 +96,35 @@ public final class BigQuerySnapshotLoader {
 
   /** Loader configuration for one snapshot publication run. */
   public record Config(
-      String outputPrefix,
+      String srcGcsPrefix,
       String snapshotId,
-      String bqProjectId,
-      String bqDatasetPrefix,
-      String bqLocation,
+      String destBqProjectId,
+      String destBqDatasetPrefix,
+      String destBqLocation,
       List<String> explicitTables,
       boolean skipBqLoad,
       boolean skipPublish) {
 
     public Config {
-      outputPrefix = stripTrailingSlashes(requireNonBlank("outputPrefix", outputPrefix));
-      parseGcsUri(outputPrefix, false);
+      srcGcsPrefix = stripTrailingSlashes(requireNonBlank("srcGcsPrefix", srcGcsPrefix));
+      parseGcsUri(srcGcsPrefix, false);
       snapshotId = requireMatch("snapshotId", snapshotId, IDENTIFIER_PATTERN);
-      bqLocation =
-          (bqLocation == null || bqLocation.isBlank()) ? DEFAULT_BQ_LOCATION : bqLocation.trim();
+      destBqLocation =
+          (destBqLocation == null || destBqLocation.isBlank())
+              ? DEFAULT_BQ_LOCATION
+              : destBqLocation.trim();
       explicitTables = explicitTables == null ? List.of() : List.copyOf(explicitTables);
       if (!skipBqLoad) {
-        bqProjectId = requireMatch("bqProjectId", bqProjectId, PROJECT_ID_PATTERN);
-        bqDatasetPrefix = requireMatch("bqDatasetPrefix", bqDatasetPrefix, IDENTIFIER_PATTERN);
+        destBqProjectId = requireMatch("destBqProjectId", destBqProjectId, PROJECT_ID_PATTERN);
+        destBqDatasetPrefix =
+            requireMatch("destBqDatasetPrefix", destBqDatasetPrefix, IDENTIFIER_PATTERN);
       } else {
-        bqProjectId = (bqProjectId == null || bqProjectId.isBlank()) ? null : bqProjectId.trim();
-        bqDatasetPrefix =
-            (bqDatasetPrefix == null || bqDatasetPrefix.isBlank()) ? null : bqDatasetPrefix.trim();
+        destBqProjectId =
+            (destBqProjectId == null || destBqProjectId.isBlank()) ? null : destBqProjectId.trim();
+        destBqDatasetPrefix =
+            (destBqDatasetPrefix == null || destBqDatasetPrefix.isBlank())
+                ? null
+                : destBqDatasetPrefix.trim();
       }
     }
   }
@@ -147,24 +153,29 @@ public final class BigQuerySnapshotLoader {
     if (!config.skipBqLoad()) {
       snapshotDataset =
           requireMatch(
-              "bqDataset",
-              config.bqDatasetPrefix() + "_" + config.snapshotId(),
+              "destBqDataset",
+              config.destBqDatasetPrefix() + "_" + config.snapshotId(),
               IDENTIFIER_PATTERN);
-      bigQueryClient.ensureDataset(config.bqProjectId(), snapshotDataset, config.bqLocation());
+      bigQueryClient.ensureDataset(
+          config.destBqProjectId(), snapshotDataset, config.destBqLocation());
       loadAndVerifyTablesInParallel(config, snapshotDataset, summaries);
     }
 
     String latestDataset = null;
     if (!config.skipPublish() && !config.skipBqLoad()) {
       latestDataset =
-          requireMatch("bqLatestDataset", config.bqDatasetPrefix() + "_latest", IDENTIFIER_PATTERN);
-      bigQueryClient.ensureDataset(config.bqProjectId(), latestDataset, config.bqLocation());
+          requireMatch(
+              "destBqLatestDataset", config.destBqDatasetPrefix() + "_latest", IDENTIFIER_PATTERN);
+      bigQueryClient.ensureDataset(
+          config.destBqProjectId(), latestDataset, config.destBqLocation());
       for (TableExportSummary summary : summaries) {
-        String viewSql = buildViewSql(config.bqProjectId(), snapshotDataset, summary.tableName());
+        String viewSql =
+            buildViewSql(config.destBqProjectId(), snapshotDataset, summary.tableName());
         bigQueryClient.createOrReplaceView(
-            config.bqProjectId(), latestDataset, summary.tableName(), viewSql);
+            config.destBqProjectId(), latestDataset, summary.tableName(), viewSql);
       }
-      LOG.info("Updated {} views in {}.{}", summaries.size(), config.bqProjectId(), latestDataset);
+      LOG.info(
+          "Updated {} views in {}.{}", summaries.size(), config.destBqProjectId(), latestDataset);
     }
 
     String bqDataset = snapshotDataset;
@@ -180,10 +191,10 @@ public final class BigQuerySnapshotLoader {
                         s.totalBytes(),
                         s.avroSchemaSha256(),
                         bqDataset != null
-                            ? config.bqProjectId() + "." + bqDataset + "." + s.tableName()
+                            ? config.destBqProjectId() + "." + bqDataset + "." + s.tableName()
                             : null,
                         bqLatest != null
-                            ? config.bqProjectId() + "." + bqLatest + "." + s.tableName()
+                            ? config.destBqProjectId() + "." + bqLatest + "." + s.tableName()
                             : null))
             .toList();
 
@@ -192,17 +203,17 @@ public final class BigQuerySnapshotLoader {
             SnapshotSummary.SUMMARY_VERSION,
             config.snapshotId(),
             snapshotTimeUtc,
-            config.skipBqLoad() ? null : config.bqProjectId(),
+            config.skipBqLoad() ? null : config.destBqProjectId(),
             bqDataset,
             bqLatest,
-            config.skipBqLoad() ? null : config.bqLocation(),
+            config.skipBqLoad() ? null : config.destBqLocation(),
             summaries.stream().mapToLong(TableExportSummary::rowCount).sum(),
             summaries.stream().mapToLong(TableExportSummary::totalBytes).sum(),
             entries.size(),
             entries);
 
     if (!config.skipPublish()) {
-      String summaryUri = config.outputPrefix() + "/" + SnapshotSummary.SUMMARY_FILENAME;
+      String summaryUri = config.srcGcsPrefix() + "/" + SnapshotSummary.SUMMARY_FILENAME;
       storageClient.writeUtf8(summaryUri, "application/json", snapshotSummary.toJson() + "\n");
       LOG.info("Wrote snapshot summary receipt to {}", summaryUri);
     }
@@ -212,7 +223,7 @@ public final class BigQuerySnapshotLoader {
   private List<TableExportSummary> discoverAndValidateExports(Config config) throws IOException {
     List<String> tableNames =
         config.explicitTables().isEmpty()
-            ? storageClient.listSubdirectories(config.outputPrefix() + "/tables/")
+            ? storageClient.listSubdirectories(config.srcGcsPrefix() + "/tables/")
             : config.explicitTables().stream()
                 .map(String::trim)
                 .filter(s -> !s.isEmpty())
@@ -220,7 +231,7 @@ public final class BigQuerySnapshotLoader {
                 .toList();
     if (tableNames.isEmpty()) {
       throw new IllegalStateException(
-          "No exported tables found under " + config.outputPrefix() + "/tables/");
+          "No exported tables found under " + config.srcGcsPrefix() + "/tables/");
     }
 
     List<TableExportSummary> summaries = new ArrayList<>(tableNames.size());
@@ -228,7 +239,7 @@ public final class BigQuerySnapshotLoader {
     String firstTable = null;
     for (String tableName : tableNames) {
       requireMatch("tableName", tableName, IDENTIFIER_PATTERN);
-      String tableDir = ReadAndWriteShardFn.formatTableDir(config.outputPrefix(), tableName);
+      String tableDir = ReadAndWriteShardFn.formatTableDir(config.srcGcsPrefix(), tableName);
       String successUri = tableDir + "/" + TableExportSummary.SUCCESS_FILENAME;
       String summaryUri = tableDir + "/" + TableExportSummary.SUMMARY_FILENAME;
       if (!storageClient.exists(successUri)) {
@@ -344,10 +355,10 @@ public final class BigQuerySnapshotLoader {
     List<String> shardUris = summary.shards().stream().map(ShardEntry::uri).toList();
     LoadResult result =
         bigQueryClient.loadAvroTable(
-            config.bqProjectId(),
+            config.destBqProjectId(),
             snapshotDataset,
             summary.tableName(),
-            config.bqLocation(),
+            config.destBqLocation(),
             shardUris);
     if (result.badRecords() != 0L) {
       throw new IllegalStateException(
@@ -360,7 +371,8 @@ public final class BigQuerySnapshotLoader {
               + ")");
     }
     long actualRows =
-        bigQueryClient.getTableRowCount(config.bqProjectId(), snapshotDataset, summary.tableName());
+        bigQueryClient.getTableRowCount(
+            config.destBqProjectId(), snapshotDataset, summary.tableName());
     if (actualRows != summary.rowCount()) {
       throw new IllegalStateException(
           "BigQuery row count mismatch for "
@@ -372,7 +384,7 @@ public final class BigQuerySnapshotLoader {
     }
     LOG.info(
         "Loaded {}.{}.{} ({} rows, {} shards, jobId={})",
-        config.bqProjectId(),
+        config.destBqProjectId(),
         snapshotDataset,
         summary.tableName(),
         actualRows,
@@ -380,11 +392,11 @@ public final class BigQuerySnapshotLoader {
         result.jobId());
   }
 
-  static String buildViewSql(String bqProjectId, String snapshotDataset, String tableName) {
-    requireMatch("bqProjectId", bqProjectId, PROJECT_ID_PATTERN);
+  static String buildViewSql(String destBqProjectId, String snapshotDataset, String tableName) {
+    requireMatch("destBqProjectId", destBqProjectId, PROJECT_ID_PATTERN);
     requireMatch("snapshotDataset", snapshotDataset, IDENTIFIER_PATTERN);
     requireMatch("tableName", tableName, IDENTIFIER_PATTERN);
-    return "SELECT * FROM `" + bqProjectId + "." + snapshotDataset + "." + tableName + "`";
+    return "SELECT * FROM `" + destBqProjectId + "." + snapshotDataset + "." + tableName + "`";
   }
 
   static BlobId parseGcsUri(String gcsUri, boolean requireObjectName) {

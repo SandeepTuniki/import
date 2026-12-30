@@ -55,8 +55,7 @@ public class SnapshotHelperMainTest {
           Timestamp.parseTimestamp("2026-12-29T18:00:00Z"),
           null,
           false,
-          null,
-          List.of("Node", "Observation", "TimeSeries"));
+          null);
 
   @Rule public final TemporaryFolder tempFolder = new TemporaryFolder();
 
@@ -82,17 +81,16 @@ public class SnapshotHelperMainTest {
     int readyCode =
         cmd.execute(
             "pick-time",
-            "--spannerProjectId=my-proj",
-            "--instanceId=my-inst",
-            "--databaseId=my-db",
-            "--excludeTables=TimeSeries",
+            "--srcSpannerProjectId=my-proj",
+            "--srcSpannerInstanceId=my-inst",
+            "--srcSpannerDatabaseId=my-db",
             "--outputFile=" + outputFile);
     assertEquals(CommandLine.ExitCode.OK, readyCode);
     assertEquals(new SpannerTarget("my-proj", "my-inst", "my-db"), captured.get());
     Resolution ready =
         TableExportSummary.objectMapper().readValue(out.toString(), Resolution.class);
     assertEquals(SnapshotTimeResolver.STATUS_READY, ready.status());
-    assertEquals(List.of("Node", "Observation"), ready.tables());
+    assertEquals("2026_12_30_06_00_00", ready.snapshotId());
     assertEquals(
         ready,
         TableExportSummary.objectMapper()
@@ -102,15 +100,14 @@ public class SnapshotHelperMainTest {
     int skipCode =
         cmd.execute(
             "pick-time",
-            "--spannerProjectId=my-proj",
-            "--instanceId=my-inst",
-            "--databaseId=my-db",
+            "--srcSpannerProjectId=my-proj",
+            "--srcSpannerInstanceId=my-inst",
+            "--srcSpannerDatabaseId=my-db",
             "--lastSnapshotTime=2026-12-29T18:00:00Z");
     assertEquals(CommandLine.ExitCode.OK, skipCode);
     Resolution skipped =
         TableExportSummary.objectMapper().readValue(out.toString(), Resolution.class);
     assertEquals(SnapshotTimeResolver.STATUS_NO_NEW_DATA, skipped.status());
-    assertTrue(skipped.tables().isEmpty());
   }
 
   @Test
@@ -126,20 +123,25 @@ public class SnapshotHelperMainTest {
 
     assertEquals(
         CommandLine.ExitCode.USAGE,
-        cmd.execute("pick-time", "--spannerProjectId=my-proj", "--instanceId=my-inst"));
+        cmd.execute(
+            "pick-time", "--srcSpannerProjectId=my-proj", "--srcSpannerInstanceId=my-inst"));
     assertEquals(
         CommandLine.ExitCode.USAGE,
         cmd.execute(
-            "pick-time", "--spannerProjectId=p", "--instanceId=i", "--databaseId=d", "--bogus=1"));
+            "pick-time",
+            "--srcSpannerProjectId=p",
+            "--srcSpannerInstanceId=i",
+            "--srcSpannerDatabaseId=d",
+            "--tables=Node"));
     assertEquals(
-        CommandLine.ExitCode.USAGE, cmd.execute("load-and-publish", "--outputPrefix=" + PREFIX));
+        CommandLine.ExitCode.USAGE, cmd.execute("load-and-publish", "--srcGcsPrefix=" + PREFIX));
 
     int errCode =
         cmd.execute(
             "pick-time",
-            "--spannerProjectId=p",
-            "--instanceId=i",
-            "--databaseId=d",
+            "--srcSpannerProjectId=p",
+            "--srcSpannerInstanceId=i",
+            "--srcSpannerDatabaseId=d",
             "--snapshotTime=not-a-timestamp");
     assertEquals(CommandLine.ExitCode.SOFTWARE, errCode);
     assertTrue(err.toString().contains("Invalid RFC3339 timestamp"));
@@ -186,10 +188,10 @@ public class SnapshotHelperMainTest {
     int okCode =
         cmd.execute(
             "load-and-publish",
-            "--outputPrefix=" + PREFIX,
+            "--srcGcsPrefix=" + PREFIX,
             "--snapshotId=2026_12_30_06_00_00",
-            "--bqProjectId=bq-proj",
-            "--bqDatasetPrefix=kg_snap",
+            "--destBqProjectId=bq-proj",
+            "--destBqDatasetPrefix=kg_snap",
             "--skipPublish");
     assertEquals(CommandLine.ExitCode.OK, okCode);
     assertEquals("bq-proj", capturedProject.get());
@@ -199,12 +201,12 @@ public class SnapshotHelperMainTest {
     assertNull(parsed.bqLatestDataset());
     assertEquals(25L, parsed.totalRows());
 
-    // --skipBqLoad succeeds without --bqProjectId or --bqDatasetPrefix.
+    // --skipBqLoad succeeds without --destBqProjectId or --destBqDatasetPrefix.
     out.getBuffer().setLength(0);
     int skipBqCode =
         cmd.execute(
             "load-and-publish",
-            "--outputPrefix=" + PREFIX,
+            "--srcGcsPrefix=" + PREFIX,
             "--snapshotId=2026_12_30_06_00_00",
             "--skipBqLoad");
     assertEquals(CommandLine.ExitCode.OK, skipBqCode);
@@ -213,26 +215,26 @@ public class SnapshotHelperMainTest {
     assertNull(skipBqSummary.bqProjectId());
     assertNull(skipBqSummary.bqDataset());
 
-    // Without --skipBqLoad, omitting --bqProjectId or --bqDatasetPrefix fails fast.
+    // Without --skipBqLoad, omitting --destBqProjectId or --destBqDatasetPrefix fails fast.
     err.getBuffer().setLength(0);
     assertEquals(
         CommandLine.ExitCode.SOFTWARE,
         cmd.execute(
             "load-and-publish",
-            "--outputPrefix=" + PREFIX,
+            "--srcGcsPrefix=" + PREFIX,
             "--snapshotId=2026_12_30_06_00_00",
-            "--bqDatasetPrefix=kg_snap"));
-    assertTrue(err.toString().contains("bqProjectId"));
+            "--destBqDatasetPrefix=kg_snap"));
+    assertTrue(err.toString().contains("destBqProjectId"));
 
     err.getBuffer().setLength(0);
     assertEquals(
         CommandLine.ExitCode.SOFTWARE,
         cmd.execute(
             "load-and-publish",
-            "--outputPrefix=" + PREFIX,
+            "--srcGcsPrefix=" + PREFIX,
             "--snapshotId=2026_12_30_06_00_00",
-            "--bqProjectId=bq-proj"));
-    assertTrue(err.toString().contains("bqDatasetPrefix"));
+            "--destBqProjectId=bq-proj"));
+    assertTrue(err.toString().contains("destBqDatasetPrefix"));
   }
 
   private static SnapshotStorageClient stubNodeExportStorage() throws IOException {
