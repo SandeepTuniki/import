@@ -7,7 +7,7 @@ Exports a consistent Cloud Spanner database snapshot to SNAPPY Avro in Google Cl
 The pipeline runs as one Cloud Workflows execution ([kg-snapshot-workflow.yaml](workflow/kg-snapshot-workflow.yaml)) backed by a single container image built from [cloudbuild.yaml](cloudbuild.yaml):
 
 1. **Overlap check:** Lists active executions of the same workflow and exits with `SKIPPED_CONCURRENT` if another execution is already running.
-2. **Timestamp resolution:** Invokes the helper Cloud Run Job (`SnapshotHelperMain pick-time`), compares against `_LATEST_SNAPSHOT.json`, and exits with `NO_NEW_DATA` when no new `SUCCESS` ingestion completed.
+2. **Timestamp resolution:** Invokes the helper Cloud Run Job (`SnapshotHelperMain pick-time --latestPointerGcs=...`), which compares against `_LATEST_SNAPSHOT.json` directly (proceeding when the pointer does not exist yet) and exits with `NO_NEW_DATA` when no new `SUCCESS` ingestion completed.
 3. **Three-tier Dataflow export:** Always launches three `SpannerExporterMain` Flex Template jobs (`Observation`: 90 workers, `TimeSeries`: 32 workers, remaining tables: 16 workers) using `n2-standard-4` private-IP workers. If any job fails or the 8-hour deadline expires, the workflow cancels all active sibling jobs before failing.
 4. **Validation and publish:** Invokes the helper Cloud Run Job (`SnapshotHelperMain load-and-publish`) to verify `_SUCCESS` and `_TABLE_EXPORT_SUMMARY.json`, load Avro shards into `<DEST_BQ_DATASET_PREFIX>_<snapshot_id>`, update `<DEST_BQ_DATASET_PREFIX>_latest` views, write `_SNAPSHOT_SUMMARY.json`, and then update `_LATEST_SNAPSHOT.json`.
 
@@ -41,7 +41,7 @@ Create four least-privilege service accounts in `<PROJECT_ID>`:
 | `<WORKFLOW_SA>` | `roles/run.viewer` | Cloud Run Job `<HELPER_JOB_NAME>` | Poll Cloud Run Job executions to completion. |
 | `<WORKFLOW_SA>` | `roles/dataflow.developer` | Project `<PROJECT_ID>` | Launch, poll, and cancel Dataflow jobs. |
 | `<WORKFLOW_SA>` | `roles/iam.serviceAccountUser` | Service account `<WORKER_SA>` | Attach `<WORKER_SA>` to Dataflow jobs. |
-| `<WORKFLOW_SA>` | `roles/storage.objectViewer` | Bucket `<SNAPSHOT_BUCKET>` | Read `_LATEST_SNAPSHOT.json` and per-run `pick.json`. |
+| `<WORKFLOW_SA>` | `roles/storage.objectViewer` | Bucket `<SNAPSHOT_BUCKET>` | Read per-run `pick.json`. |
 | `<WORKFLOW_SA>` | `roles/logging.logWriter` | Project `<PROJECT_ID>` | Write workflow status and failure logs. |
 | `<HELPER_SA>` | `roles/spanner.databaseReader` | Spanner DB `<SRC_SPANNER_DATABASE_ID>` | Query `IngestionLock`, `IngestionHistory`, and retention metadata. |
 | `<HELPER_SA>` | `roles/storage.objectAdmin` | Bucket `<SNAPSHOT_BUCKET>` | Read export summaries and write `pick.json`, `_SNAPSHOT_SUMMARY.json`, and `_LATEST_SNAPSHOT.json`. |
@@ -140,7 +140,7 @@ All deployment steps are manual.
      --location=<LOCATION> \
      --service-account=<WORKFLOW_SA> \
      --source=pipeline/export/workflow/kg-snapshot-workflow.yaml \
-     --set-env-vars="PROJECT_ID=<PROJECT_ID>,LOCATION=<LOCATION>,SRC_SPANNER_PROJECT_ID=<SRC_SPANNER_PROJECT_ID>,SRC_SPANNER_INSTANCE_ID=<SRC_SPANNER_INSTANCE_ID>,SRC_SPANNER_DATABASE_ID=<SRC_SPANNER_DATABASE_ID>,GCS_BASE_PREFIX=gs://<SNAPSHOT_BUCKET>/<BASE_PREFIX_PATH>,TEMP_LOCATION=gs://<DATAFLOW_TMP_BUCKET>/_dataflow_tmp,DEST_BQ_PROJECT_ID=<DEST_BQ_PROJECT_ID>,DEST_BQ_DATASET_PREFIX=<DEST_BQ_DATASET_PREFIX>,DEST_BQ_LOCATION=US,FLEX_TEMPLATE_GCS=gs://<TEMPLATE_BUCKET>/templates/flex/export/export-<VERSION>.json,WORKER_SERVICE_ACCOUNT=<WORKER_SA>,SUBNETWORK=<SUBNETWORK_URL>,HELPER_JOB_NAME=<HELPER_JOB_NAME>"
+     --set-env-vars="PROJECT_ID=<PROJECT_ID>,LOCATION=<LOCATION>,SRC_SPANNER_PROJECT_ID=<SRC_SPANNER_PROJECT_ID>,SRC_SPANNER_INSTANCE_ID=<SRC_SPANNER_INSTANCE_ID>,SRC_SPANNER_DATABASE_ID=<SRC_SPANNER_DATABASE_ID>,GCS_BUCKET=<SNAPSHOT_BUCKET>,GCS_PREFIX=<BASE_PREFIX_PATH>,TEMP_LOCATION=gs://<DATAFLOW_TMP_BUCKET>/_dataflow_tmp,DEST_BQ_PROJECT_ID=<DEST_BQ_PROJECT_ID>,DEST_BQ_DATASET_PREFIX=<DEST_BQ_DATASET_PREFIX>,DEST_BQ_LOCATION=US,FLEX_TEMPLATE_GCS=gs://<TEMPLATE_BUCKET>/templates/flex/export/export-<VERSION>.json,WORKER_SERVICE_ACCOUNT=<WORKER_SA>,SUBNETWORK=<SUBNETWORK_URL>,HELPER_JOB_NAME=<HELPER_JOB_NAME>"
    ```
 
 ## Schedule

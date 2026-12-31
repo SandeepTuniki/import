@@ -162,6 +162,13 @@ public final class SnapshotHelperMain {
     String lastSnapshotTime;
 
     @Option(
+        names = "--latestPointerGcs",
+        description =
+            "Optional gs:// URI to the latest published snapshot pointer JSON used when"
+                + " --lastSnapshotTime is omitted.")
+    String latestPointerGcs;
+
+    @Option(
         names = "--force",
         defaultValue = "false",
         description = "Export even if no new SUCCESS ingestion completed since --lastSnapshotTime.")
@@ -180,15 +187,52 @@ public final class SnapshotHelperMain {
               requireNonBlank("--srcSpannerProjectId", srcSpannerProjectId),
               requireNonBlank("--srcSpannerInstanceId", srcSpannerInstanceId),
               requireNonBlank("--srcSpannerDatabaseId", srcSpannerDatabaseId));
+      String trimmedPointer = null;
+      if (latestPointerGcs != null) {
+        trimmedPointer = requireNonBlank("--latestPointerGcs", latestPointerGcs);
+        GcsClient.validateGcsUri(trimmedPointer, true);
+      }
+
+      GcsClient gcsClient = null;
+      String effectiveLastSnapshotTime = lastSnapshotTime;
+      if ((lastSnapshotTime == null || lastSnapshotTime.isBlank())
+          && trimmedPointer != null
+          && (snapshotTime == null || snapshotTime.isBlank())
+          && !force) {
+        gcsClient = parent.gcsClientSupplier.get();
+        if (gcsClient.exists(trimmedPointer)) {
+          BigQuerySnapshotLoader.LatestSnapshotPointer pointer =
+              BigQuerySnapshotLoader.LatestSnapshotPointer.parse(
+                  gcsClient.readUtf8(trimmedPointer));
+          if (pointer.snapshotTimeUtc() == null || pointer.snapshotTimeUtc().isBlank()) {
+            throw new IllegalStateException(
+                "Latest snapshot pointer at " + trimmedPointer + " is missing snapshot_time_utc");
+          }
+          effectiveLastSnapshotTime = pointer.snapshotTimeUtc().trim();
+          LOG.info(
+              "Using last snapshot time {} from {}", effectiveLastSnapshotTime, trimmedPointer);
+        } else {
+          LOG.info(
+              "No latest snapshot pointer found at {}; proceeding without --lastSnapshotTime",
+              trimmedPointer);
+        }
+      }
+
       SnapshotTimeResolver.Resolution resolution =
           SnapshotTimeResolver.resolve(
-              parent.spannerStateReader.read(target), snapshotTime, lastSnapshotTime, force);
+              parent.spannerStateReader.read(target),
+              snapshotTime,
+              effectiveLastSnapshotTime,
+              force);
       String json = resolution.toJson();
       if (outputFile != null) {
         String trimmedOutput = requireNonBlank("--outputFile", outputFile);
         if (trimmedOutput.startsWith("gs://")) {
           GcsClient.validateGcsUri(trimmedOutput, true);
-          parent.gcsClientSupplier.get().writeUtf8(trimmedOutput, "application/json", json + "\n");
+          if (gcsClient == null) {
+            gcsClient = parent.gcsClientSupplier.get();
+          }
+          gcsClient.writeUtf8(trimmedOutput, "application/json", json + "\n");
           LOG.info("Wrote snapshot time resolution to {}", trimmedOutput);
         } else {
           Path path = Path.of(trimmedOutput);

@@ -3,10 +3,13 @@
 #
 # Required env vars:
 #   PROJECT_ID, LOCATION, SRC_SPANNER_PROJECT_ID, SRC_SPANNER_INSTANCE_ID,
-#   SRC_SPANNER_DATABASE_ID, GCS_BASE_PREFIX, DEST_BQ_PROJECT_ID,
+#   SRC_SPANNER_DATABASE_ID, GCS_BUCKET, DEST_BQ_PROJECT_ID,
 #   DEST_BQ_DATASET_PREFIX, FLEX_TEMPLATE_GCS, WORKER_SERVICE_ACCOUNT,
 #   SUBNETWORK, HELPER_JOB_NAME
-# Optional env vars: TEMP_LOCATION (default: <GCS_BASE_PREFIX>/_dataflow_tmp), DEST_BQ_LOCATION (default: US)
+# Optional env vars:
+#   GCS_PREFIX (no leading/trailing slashes; default: "")
+#   TEMP_LOCATION (default: gs://<GCS_BUCKET>[/<GCS_PREFIX>]/_dataflow_tmp)
+#   DEST_BQ_LOCATION (default: US)
 # Optional runtime args: snapshotTime (RFC3339 override), force (default: false)
 
 main:
@@ -27,6 +30,8 @@ main:
           - src_spanner_project_id: '${sys.get_env("SRC_SPANNER_PROJECT_ID")}'
           - src_spanner_instance_id: '${sys.get_env("SRC_SPANNER_INSTANCE_ID")}'
           - src_spanner_database_id: '${sys.get_env("SRC_SPANNER_DATABASE_ID")}'
+          - gcs_bucket: '${sys.get_env("GCS_BUCKET")}'
+          - gcs_prefix: '${sys.get_env("GCS_PREFIX", "")}'
           - dest_bq_project_id: '${sys.get_env("DEST_BQ_PROJECT_ID")}'
           - dest_bq_dataset_prefix: '${sys.get_env("DEST_BQ_DATASET_PREFIX")}'
           - dest_bq_location: '${sys.get_env("DEST_BQ_LOCATION", "US")}'
@@ -46,15 +51,25 @@ main:
               - {tier: "observation", maxWorkers: 90, tables: "Observation", excludeTables: ""}
               - {tier: "timeseries", maxWorkers: 32, tables: "TimeSeries", excludeTables: ""}
               - {tier: "other", maxWorkers: 16, tables: "", excludeTables: "Observation,TimeSeries"}
-    - strip_base_prefix:
-        call: strip_trailing_slashes
-        args:
-          value: '${sys.get_env("GCS_BASE_PREFIX")}'
-        result: gcs_base_prefix
-    - derive_paths:
+    - check_gcs_prefix:
+        switch:
+          - condition: '${gcs_prefix != "" and (text.substring(gcs_prefix, 0, 1) == "/" or text.substring(gcs_prefix, len(gcs_prefix) - 1, len(gcs_prefix)) == "/")}'
+            raise: '${"GCS_PREFIX must not start or end with /: " + gcs_prefix}'
+    - derive_gcs_paths:
+        switch:
+          - condition: ${gcs_prefix == ""}
+            assign:
+              - object_prefix: ""
+              - gcs_base_prefix: '${"gs://" + gcs_bucket}'
+          - condition: true
+            assign:
+              - object_prefix: '${gcs_prefix + "/"}'
+              - gcs_base_prefix: '${"gs://" + gcs_bucket + "/" + gcs_prefix}'
+    - set_uris:
         assign:
+          - pick_object_path: '${object_prefix + "_workflow_runs/" + self_execution_id + "/pick.json"}'
+          - pick_output_uri: '${"gs://" + gcs_bucket + "/" + pick_object_path}'
           - latest_pointer_uri: '${gcs_base_prefix + "/_LATEST_SNAPSHOT.json"}'
-          - pick_output_uri: '${gcs_base_prefix + "/_workflow_runs/" + self_execution_id + "/pick.json"}'
     - default_temp_location:
         switch:
           - condition: ${temp_location == ""}
@@ -104,27 +119,7 @@ main:
                     status: "SKIPPED_CONCURRENT"
                     activeExecutions: ${other_active}
 
-    # Best-effort read of previous published snapshot timestamp for skip-when-unchanged checks.
-    - init_last_snapshot_time:
-        assign:
-          - last_snapshot_time: ""
-    - maybe_fetch_pointer:
-        switch:
-          - condition: ${not force and snapshot_time_override == ""}
-            steps:
-              - fetch_pointer:
-                  call: read_gcs_json
-                  args:
-                    gcs_uri: ${latest_pointer_uri}
-                    allow_not_found: true
-                  result: pointer_doc
-              - extract_pointer_ts:
-                  switch:
-                    - condition: ${pointer_doc != null}
-                      assign:
-                        - last_snapshot_time: '${string(default(map.get(pointer_doc, "snapshot_time_utc"), ""))}'
-
-    # Step 1: Resolve snapshot timestamp via helper Cloud Run Job.
+    # Step 1: Resolve snapshot timestamp (and read _LATEST_SNAPSHOT.json) via Cloud Run Job.
     - build_pick_args:
         assign:
           - pick_args:
@@ -135,17 +130,13 @@ main:
               - '${"--srcSpannerProjectId=" + src_spanner_project_id}'
               - '${"--srcSpannerInstanceId=" + src_spanner_instance_id}'
               - '${"--srcSpannerDatabaseId=" + src_spanner_database_id}'
+              - '${"--latestPointerGcs=" + latest_pointer_uri}'
               - '${"--outputFile=" + pick_output_uri}'
     - add_pick_snapshot_time:
         switch:
           - condition: ${snapshot_time_override != ""}
             assign:
               - pick_args: ${list.concat(pick_args, ["--snapshotTime=" + snapshot_time_override])}
-    - add_pick_last_snapshot_time:
-        switch:
-          - condition: ${last_snapshot_time != ""}
-            assign:
-              - pick_args: ${list.concat(pick_args, ["--lastSnapshotTime=" + last_snapshot_time])}
     - add_pick_force:
         switch:
           - condition: ${force}
@@ -160,12 +151,20 @@ main:
               containerOverrides:
                 - args: ${pick_args}
           connector_params: {timeout: 1800}
-    - read_pick_result:
-        call: read_gcs_json
+    - fetch_pick_result:
+        call: http.get
         args:
-          gcs_uri: ${pick_output_uri}
-          allow_not_found: false
-        result: pick_result
+          url: '${"https://storage.googleapis.com/storage/v1/b/" + text.url_encode(gcs_bucket) + "/o/" + text.url_encode(pick_object_path) + "?alt=media"}'
+          auth: {type: OAuth2}
+        result: pick_http_resp
+    - decode_pick_result:
+        switch:
+          - condition: '${get_type(pick_http_resp.body) == "string"}'
+            assign:
+              - pick_result: ${json.decode(pick_http_resp.body)}
+          - condition: true
+            assign:
+              - pick_result: ${pick_http_resp.body}
     - check_pick_status:
         switch:
           - condition: '${default(map.get(pick_result, "status"), "") == "NO_NEW_DATA"}'
@@ -416,64 +415,6 @@ main:
           snapshotGcsPrefix: ${snapshot_gcs_prefix}
           dataflowJobs: ${launched_jobs}
           latestPointerGcs: ${latest_pointer_uri}
-
-strip_trailing_slashes:
-  params: [value]
-  steps:
-    - check_slash:
-        switch:
-          - condition: '${len(value) > 0 and text.substring(value, len(value) - 1, len(value)) == "/"}'
-            assign:
-              - value: '${text.substring(value, 0, len(value) - 1)}'
-            next: check_slash
-    - done:
-        return: ${value}
-
-read_gcs_json:
-  params: [gcs_uri, allow_not_found]
-  steps:
-    - validate_scheme:
-        switch:
-          - condition: '${len(gcs_uri) <= 5 or text.substring(gcs_uri, 0, 5) != "gs://"}'
-            raise: '${"Invalid GCS URI: " + gcs_uri}'
-    - split_uri:
-        assign:
-          - no_scheme: ${text.substring(gcs_uri, 5, len(gcs_uri))}
-          - uri_parts: ${text.split(no_scheme, "/")}
-          - bucket: ${uri_parts[0]}
-    - validate_bucket:
-        switch:
-          - condition: '${bucket == "" or len(uri_parts) < 2}'
-            raise: '${"Incomplete GCS URI: " + gcs_uri}'
-    - build_object_name:
-        assign:
-          - object_name: ${text.substring(no_scheme, len(bucket) + 1, len(no_scheme))}
-    - validate_object_name:
-        switch:
-          - condition: '${object_name == ""}'
-            raise: '${"Incomplete GCS URI: " + gcs_uri}'
-    - fetch_object:
-        try:
-          call: http.get
-          args:
-            url: '${"https://storage.googleapis.com/storage/v1/b/" + text.url_encode(bucket) + "/o/" + text.url_encode(object_name) + "?alt=media"}'
-            auth: {type: OAuth2}
-          result: http_resp
-        except:
-          as: http_err
-          steps:
-            - maybe_ignore_404:
-                switch:
-                  - condition: ${allow_not_found and default(map.get(http_err, "code"), 0) == 404}
-                    return: null
-            - rethrow_err:
-                raise: '${"Failed to read " + gcs_uri + ": " + json.encode_to_string(http_err)}'
-    - decode_body:
-        switch:
-          - condition: '${get_type(http_resp.body) == "string"}'
-            return: ${json.decode(http_resp.body)}
-          - condition: true
-            return: ${http_resp.body}
 
 other_active_jobs:
   params: [active_jobs, done_job_ids, exclude_job_id]

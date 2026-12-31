@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.datacommons.export.BigQueryClient.LoadResult;
 import org.datacommons.export.SnapshotTimeResolver.Resolution;
@@ -184,6 +185,113 @@ public class SnapshotHelperMainTest {
             "--outputFile=gs://test-bucket/"));
     assertNull(writtenUri.get());
     assertTrue(err.toString().contains("Incomplete GCS URI"));
+  }
+
+  @Test
+  public void pickTime_latestPointerGcs_readsMissingForceAndInvalidUri() throws Exception {
+    String pointerUri = "gs://test-bucket/snapshots/_LATEST_SNAPSHOT.json";
+    String outputUri = PREFIX + "/_workflow_runs/exec-2/pick.json";
+    Map<String, String> gcsFiles = new LinkedHashMap<>();
+    AtomicInteger gcsSupplierCalls = new AtomicInteger();
+    GcsClient stubGcs =
+        new GcsClient() {
+          @Override
+          public boolean exists(String gcsUri) {
+            return gcsFiles.containsKey(gcsUri);
+          }
+
+          @Override
+          public String readUtf8(String gcsUri) throws IOException {
+            String value = gcsFiles.get(gcsUri);
+            if (value == null) throw new IOException("Not found: " + gcsUri);
+            return value;
+          }
+
+          @Override
+          public void writeUtf8(String gcsUri, String contentType, String content) {
+            gcsFiles.put(gcsUri, content);
+          }
+        };
+
+    StringWriter out = new StringWriter();
+    StringWriter err = new StringWriter();
+    CommandLine cmd =
+        SnapshotHelperMain.createCommandLine(
+            t -> IDLE_STATE,
+            unused -> {
+              throw new AssertionError("loader unused");
+            },
+            () -> {
+              gcsSupplierCalls.incrementAndGet();
+              return stubGcs;
+            },
+            new PrintWriter(out, true),
+            new PrintWriter(err, true));
+
+    // Missing pointer (first run) returns READY.
+    int firstRunCode =
+        cmd.execute(
+            "pick-time",
+            "--srcSpannerProjectId=my-proj",
+            "--srcSpannerInstanceId=my-inst",
+            "--srcSpannerDatabaseId=my-db",
+            "--latestPointerGcs=" + pointerUri,
+            "--outputFile=" + outputUri);
+    assertEquals(CommandLine.ExitCode.OK, firstRunCode);
+    assertEquals(1, gcsSupplierCalls.get());
+    Resolution firstRun =
+        TableExportSummary.objectMapper().readValue(out.toString(), Resolution.class);
+    assertEquals(SnapshotTimeResolver.STATUS_READY, firstRun.status());
+
+    // Existing pointer matching latest SUCCESS returns NO_NEW_DATA and reuses GcsClient.
+    gcsSupplierCalls.set(0);
+    gcsFiles.put(
+        pointerUri,
+        "{\"snapshot_id\":\"2026_12_29_18_00_00\",\"snapshot_time_utc\":\"2026-12-29T18:00:00Z\"}");
+    out.getBuffer().setLength(0);
+    int noNewCode =
+        cmd.execute(
+            "pick-time",
+            "--srcSpannerProjectId=my-proj",
+            "--srcSpannerInstanceId=my-inst",
+            "--srcSpannerDatabaseId=my-db",
+            "--latestPointerGcs=" + pointerUri,
+            "--outputFile=" + outputUri);
+    assertEquals(CommandLine.ExitCode.OK, noNewCode);
+    assertEquals(1, gcsSupplierCalls.get());
+    Resolution noNew =
+        TableExportSummary.objectMapper().readValue(out.toString(), Resolution.class);
+    assertEquals(SnapshotTimeResolver.STATUS_NO_NEW_DATA, noNew.status());
+
+    // --force ignores the pointer (even if malformed) and returns READY.
+    gcsFiles.put(pointerUri, "{invalid-json");
+    out.getBuffer().setLength(0);
+    int forceCode =
+        cmd.execute(
+            "pick-time",
+            "--srcSpannerProjectId=my-proj",
+            "--srcSpannerInstanceId=my-inst",
+            "--srcSpannerDatabaseId=my-db",
+            "--latestPointerGcs=" + pointerUri,
+            "--force");
+    assertEquals(CommandLine.ExitCode.OK, forceCode);
+    Resolution forced =
+        TableExportSummary.objectMapper().readValue(out.toString(), Resolution.class);
+    assertEquals(SnapshotTimeResolver.STATUS_READY, forced.status());
+
+    // Invalid URI fails fast before creating GcsClient.
+    gcsSupplierCalls.set(0);
+    err.getBuffer().setLength(0);
+    assertEquals(
+        CommandLine.ExitCode.SOFTWARE,
+        cmd.execute(
+            "pick-time",
+            "--srcSpannerProjectId=my-proj",
+            "--srcSpannerInstanceId=my-inst",
+            "--srcSpannerDatabaseId=my-db",
+            "--latestPointerGcs=not-gcs"));
+    assertEquals(0, gcsSupplierCalls.get());
+    assertTrue(err.toString().contains("Invalid GCS URI"));
   }
 
   @Test
