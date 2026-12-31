@@ -1,0 +1,80 @@
+# Standalone build and smoke-check pipeline for the Spanner KG snapshot exporter.
+# Produces one container image reused by both Dataflow Flex Template and Cloud Run Job.
+# Does not deploy or update live Cloud Run Jobs, Workflows, or Scheduler entries.
+#
+# Usage:
+#   gcloud builds submit --config pipeline/export/cloudbuild.yaml \
+#     --substitutions=_VERSION=<version>,_TEMPLATE_BUCKET=<bucket>,_IMAGE_GCR_PATH=<image_path> .
+
+steps:
+  # 1. Build the shaded JAR with Maven.
+  - name: 'maven:3.9-eclipse-temurin-17'
+    entrypoint: 'mvn'
+    args:
+      - 'clean'
+      - 'package'
+      - '-DskipTests'
+      - '-Dmaven.repo.local=/workspace/.m2/repository'
+      - '-pl'
+      - 'pipeline/export'
+      - '-am'
+      - '-Drevision=${_VERSION}'
+    id: 'build-jar'
+
+  # 2. Build and push the Dataflow Flex Template image and spec JSON.
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: 'gcloud'
+    args:
+      - 'dataflow'
+      - 'flex-template'
+      - 'build'
+      - 'gs://${_TEMPLATE_BUCKET}/templates/flex/export/export-${_VERSION}.json'
+      - '--image-gcr-path'
+      - '${_IMAGE_GCR_PATH}:${_VERSION}'
+      - '--sdk-language'
+      - 'JAVA'
+      - '--flex-template-base-image'
+      - 'JAVA17_DISTROLESS'
+      - '--metadata-file'
+      - 'pipeline/export/export-metadata.json'
+      - '--jar'
+      - 'pipeline/export/target/export-bundled-${_VERSION}.jar'
+      - '--env'
+      - 'FLEX_TEMPLATE_JAVA_MAIN_CLASS=org.datacommons.export.SpannerExporterMain'
+    id: 'build-flex-template'
+
+  # 3. Smoke-check single-image reuse for the SnapshotHelperMain Cloud Run Job.
+  - name: 'gcr.io/cloud-builders/docker'
+    entrypoint: 'docker'
+    args:
+      - 'run'
+      - '--rm'
+      - '--entrypoint=/usr/local/bin/java'
+      - '${_IMAGE_GCR_PATH}:${_VERSION}'
+      - '-cp'
+      - '/template/*'
+      - 'org.datacommons.export.SnapshotHelperMain'
+      - '--help'
+    id: 'smoke-check-helper'
+
+  # 4. Optionally promote an alias tag (for example, latest or stable) when _TAG differs from _VERSION.
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -e
+        if [ -n "${_TAG}" ] && [ "${_TAG}" != "${_VERSION}" ]; then
+          gcloud artifacts docker tags add "${_IMAGE_GCR_PATH}:${_VERSION}" "${_IMAGE_GCR_PATH}:${_TAG}"
+          gcloud storage cp "gs://${_TEMPLATE_BUCKET}/templates/flex/export/export-${_VERSION}.json" "gs://${_TEMPLATE_BUCKET}/templates/flex/export/export-${_TAG}.json"
+        fi
+    id: 'tag-image-and-template'
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+substitutions:
+  _VERSION: "$SHORT_SHA"
+  _TAG: ""
+  _TEMPLATE_BUCKET: "your-template-bucket"
+  _IMAGE_GCR_PATH: "us-docker.pkg.dev/your-project/your-repo/spanner-export"

@@ -14,6 +14,8 @@
 
 package org.datacommons.export;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -53,7 +55,29 @@ public final class BigQuerySnapshotLoader {
       String destBqLocation,
       List<String> explicitTables,
       boolean skipBqLoad,
-      boolean skipPublish) {
+      boolean skipPublish,
+      String latestPointerGcs) {
+
+    public Config(
+        String srcGcsPrefix,
+        String snapshotId,
+        String destBqProjectId,
+        String destBqDatasetPrefix,
+        String destBqLocation,
+        List<String> explicitTables,
+        boolean skipBqLoad,
+        boolean skipPublish) {
+      this(
+          srcGcsPrefix,
+          snapshotId,
+          destBqProjectId,
+          destBqDatasetPrefix,
+          destBqLocation,
+          explicitTables,
+          skipBqLoad,
+          skipPublish,
+          null);
+    }
 
     public Config {
       srcGcsPrefix = GcsClient.stripTrailingSlashes(requireNonBlank("srcGcsPrefix", srcGcsPrefix));
@@ -76,6 +100,32 @@ public final class BigQuerySnapshotLoader {
                 ? null
                 : destBqDatasetPrefix.trim();
       }
+      if (latestPointerGcs == null || latestPointerGcs.isBlank()) {
+        latestPointerGcs = null;
+      } else {
+        latestPointerGcs = latestPointerGcs.trim();
+        GcsClient.validateGcsUri(latestPointerGcs, true);
+      }
+    }
+  }
+
+  /** Pointer JSON written after {@code _SNAPSHOT_SUMMARY.json} for workflow change detection. */
+  @JsonIgnoreProperties(ignoreUnknown = true)
+  public record LatestSnapshotPointer(
+      @JsonProperty("snapshot_id") String snapshotId,
+      @JsonProperty("snapshot_time_utc") String snapshotTimeUtc,
+      @JsonProperty("summary_uri") String summaryUri,
+      @JsonProperty("bq_project_id") String bqProjectId,
+      @JsonProperty("bq_dataset") String bqDataset,
+      @JsonProperty("bq_latest_dataset") String bqLatestDataset,
+      @JsonProperty("bq_location") String bqLocation) {
+
+    public String toJson() throws IOException {
+      return TableExportSummary.objectMapper().writeValueAsString(this);
+    }
+
+    public static LatestSnapshotPointer parse(String json) throws IOException {
+      return TableExportSummary.objectMapper().readValue(json, LatestSnapshotPointer.class);
     }
   }
 
@@ -172,6 +222,19 @@ public final class BigQuerySnapshotLoader {
       String summaryUri = config.srcGcsPrefix() + "/" + SnapshotSummary.SUMMARY_FILENAME;
       gcsClient.writeUtf8(summaryUri, "application/json", snapshotSummary.toJson() + "\n");
       LOG.info("Wrote snapshot summary receipt to {}", summaryUri);
+      if (config.latestPointerGcs() != null && !config.skipBqLoad()) {
+        LatestSnapshotPointer pointer =
+            new LatestSnapshotPointer(
+                config.snapshotId(),
+                snapshotTimeUtc,
+                summaryUri,
+                config.destBqProjectId(),
+                bqDataset,
+                bqLatest,
+                config.destBqLocation());
+        gcsClient.writeUtf8(config.latestPointerGcs(), "application/json", pointer.toJson() + "\n");
+        LOG.info("Updated latest snapshot pointer at {}", config.latestPointerGcs());
+      }
     }
     return snapshotSummary;
   }

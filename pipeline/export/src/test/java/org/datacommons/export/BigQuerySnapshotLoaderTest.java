@@ -302,6 +302,116 @@ public class BigQuerySnapshotLoaderTest {
         () ->
             new Config(
                 PREFIX, SNAPSHOT_ID, BQ_PROJECT, "bad`dataset", "US", List.of(), false, false));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new Config(
+                PREFIX,
+                SNAPSHOT_ID,
+                BQ_PROJECT,
+                BQ_PREFIX,
+                "US",
+                List.of(),
+                false,
+                false,
+                "/local/pointer.json"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new Config(
+                PREFIX,
+                SNAPSHOT_ID,
+                BQ_PROJECT,
+                BQ_PREFIX,
+                "US",
+                List.of(),
+                false,
+                false,
+                "gs://test-bucket/"));
+    Config blankPointer =
+        new Config(PREFIX, SNAPSHOT_ID, BQ_PROJECT, BQ_PREFIX, "US", List.of(), false, false, "  ");
+    assertNull(blankPointer.latestPointerGcs());
+  }
+
+  @Test
+  public void loadAndPublish_latestPointer_writesAfterSummaryAndSkipsOnPartialModes()
+      throws Exception {
+    String pointerUri = "gs://test-bucket/snapshots/_LATEST_SNAPSHOT.json";
+    FakeStorageClient storage = new FakeStorageClient();
+    addTableExport(
+        storage,
+        "Node",
+        SNAPSHOT_TIME,
+        50L,
+        List.of(new ShardEntry(0, PREFIX + "/tables/Node/0.avro", 50L, 400L)));
+    FakeBigQueryClient bq = new FakeBigQueryClient();
+    bq.rowCounts.put("Node", 50L);
+
+    new BigQuerySnapshotLoader(storage, bq)
+        .loadAndPublish(
+            new Config(
+                PREFIX,
+                SNAPSHOT_ID,
+                BQ_PROJECT,
+                BQ_PREFIX,
+                "US",
+                List.of(),
+                false,
+                false,
+                pointerUri));
+
+    String summaryUri = PREFIX + "/" + SnapshotSummary.SUMMARY_FILENAME;
+    assertEquals(List.of(summaryUri, pointerUri), storage.writeOrder);
+    @SuppressWarnings("unchecked")
+    Map<String, Object> pointer =
+        TableExportSummary.objectMapper().readValue(storage.readUtf8(pointerUri), Map.class);
+    assertEquals(
+        Map.of(
+            "snapshot_id", SNAPSHOT_ID,
+            "snapshot_time_utc", SNAPSHOT_TIME,
+            "summary_uri", summaryUri,
+            "bq_project_id", BQ_PROJECT,
+            "bq_dataset", BQ_PREFIX + "_" + SNAPSHOT_ID,
+            "bq_latest_dataset", BQ_PREFIX + "_latest",
+            "bq_location", "US"),
+        pointer);
+
+    // --skipPublish must not write _LATEST_SNAPSHOT.json.
+    FakeStorageClient skipPublishStorage = new FakeStorageClient();
+    addTableExport(
+        skipPublishStorage,
+        "Node",
+        SNAPSHOT_TIME,
+        50L,
+        List.of(new ShardEntry(0, PREFIX + "/tables/Node/0.avro", 50L, 400L)));
+    new BigQuerySnapshotLoader(skipPublishStorage, bq)
+        .loadAndPublish(
+            new Config(
+                PREFIX,
+                SNAPSHOT_ID,
+                BQ_PROJECT,
+                BQ_PREFIX,
+                "US",
+                List.of(),
+                false,
+                true,
+                pointerUri));
+    assertFalse(skipPublishStorage.exists(pointerUri));
+    assertTrue(skipPublishStorage.writeOrder.isEmpty());
+
+    // --skipBqLoad must write _SNAPSHOT_SUMMARY.json but not _LATEST_SNAPSHOT.json.
+    FakeStorageClient skipBqStorage = new FakeStorageClient();
+    addTableExport(
+        skipBqStorage,
+        "Node",
+        SNAPSHOT_TIME,
+        50L,
+        List.of(new ShardEntry(0, PREFIX + "/tables/Node/0.avro", 50L, 400L)));
+    new BigQuerySnapshotLoader(skipBqStorage, null)
+        .loadAndPublish(
+            new Config(PREFIX, SNAPSHOT_ID, null, null, "US", List.of(), true, false, pointerUri));
+    assertEquals(List.of(summaryUri), skipBqStorage.writeOrder);
+    assertFalse(skipBqStorage.exists(pointerUri));
   }
 
   @Test
@@ -468,6 +578,7 @@ public class BigQuerySnapshotLoaderTest {
 
   private static final class FakeStorageClient extends GcsClient {
     final Map<String, String> files = new LinkedHashMap<>();
+    final List<String> writeOrder = new ArrayList<>();
 
     @Override
     public List<String> listSubdirectories(String gcsPrefix) {
@@ -496,6 +607,7 @@ public class BigQuerySnapshotLoaderTest {
 
     @Override
     public void writeUtf8(String gcsUri, String contentType, String content) {
+      writeOrder.add(gcsUri);
       files.put(gcsUri, content);
     }
   }

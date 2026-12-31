@@ -25,7 +25,10 @@ import java.nio.file.Path;
 import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.datacommons.export.SpannerClientFactory.SpannerTarget;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
@@ -46,6 +49,8 @@ import picocli.CommandLine.ParentCommand;
     })
 public final class SnapshotHelperMain {
 
+  private static final Logger LOG = LoggerFactory.getLogger(SnapshotHelperMain.class);
+
   @FunctionalInterface
   interface SpannerStateReader {
     SnapshotTimeResolver.SpannerState read(SpannerTarget target);
@@ -53,14 +58,17 @@ public final class SnapshotHelperMain {
 
   private final SpannerStateReader spannerStateReader;
   private final Function<String, BigQuerySnapshotLoader> loaderFactory;
+  private final Supplier<GcsClient> gcsClientSupplier;
   private final PrintWriter out;
 
   SnapshotHelperMain(
       SpannerStateReader spannerStateReader,
       Function<String, BigQuerySnapshotLoader> loaderFactory,
+      Supplier<GcsClient> gcsClientSupplier,
       PrintWriter out) {
     this.spannerStateReader = Objects.requireNonNull(spannerStateReader, "spannerStateReader");
     this.loaderFactory = Objects.requireNonNull(loaderFactory, "loaderFactory");
+    this.gcsClientSupplier = Objects.requireNonNull(gcsClientSupplier, "gcsClientSupplier");
     this.out = Objects.requireNonNull(out, "out");
   }
 
@@ -69,6 +77,7 @@ public final class SnapshotHelperMain {
         createCommandLine(
                 SnapshotHelperMain::readSpannerStateFromGcp,
                 SnapshotHelperMain::createDefaultLoader,
+                GcsClient::createDefault,
                 new PrintWriter(System.out, true),
                 new PrintWriter(System.err, true))
             .execute(args));
@@ -77,10 +86,12 @@ public final class SnapshotHelperMain {
   static CommandLine createCommandLine(
       SpannerStateReader spannerStateReader,
       Function<String, BigQuerySnapshotLoader> loaderFactory,
+      Supplier<GcsClient> gcsClientSupplier,
       PrintWriter out,
       PrintWriter err) {
     CommandLine cmd =
-        new CommandLine(new SnapshotHelperMain(spannerStateReader, loaderFactory, out));
+        new CommandLine(
+            new SnapshotHelperMain(spannerStateReader, loaderFactory, gcsClientSupplier, out));
     return cmd.setOut(out).setErr(err);
   }
 
@@ -158,8 +169,9 @@ public final class SnapshotHelperMain {
 
     @Option(
         names = "--outputFile",
-        description = "Optional local file path where the JSON output is also written.")
-    Path outputFile;
+        description =
+            "Optional local file path or gs:// URI where the JSON output is also written.")
+    String outputFile;
 
     @Override
     public Integer call() throws IOException {
@@ -173,9 +185,18 @@ public final class SnapshotHelperMain {
               parent.spannerStateReader.read(target), snapshotTime, lastSnapshotTime, force);
       String json = resolution.toJson();
       if (outputFile != null) {
-        Path dir = outputFile.toAbsolutePath().getParent();
-        if (dir != null) Files.createDirectories(dir);
-        Files.writeString(outputFile, json + "\n", StandardCharsets.UTF_8);
+        String trimmedOutput = requireNonBlank("--outputFile", outputFile);
+        if (trimmedOutput.startsWith("gs://")) {
+          GcsClient.validateGcsUri(trimmedOutput, true);
+          parent.gcsClientSupplier.get().writeUtf8(trimmedOutput, "application/json", json + "\n");
+          LOG.info("Wrote snapshot time resolution to {}", trimmedOutput);
+        } else {
+          Path path = Path.of(trimmedOutput);
+          Path dir = path.toAbsolutePath().getParent();
+          if (dir != null) Files.createDirectories(dir);
+          Files.writeString(path, json + "\n", StandardCharsets.UTF_8);
+          LOG.info("Wrote snapshot time resolution to {}", path);
+        }
       }
       parent.out.println(json);
       parent.out.flush();
@@ -240,6 +261,13 @@ public final class SnapshotHelperMain {
         description = "Skip updating _latest views and writing _SNAPSHOT_SUMMARY.json.")
     boolean skipPublish;
 
+    @Option(
+        names = "--latestPointerGcs",
+        description =
+            "Optional gs:// URI for the latest published snapshot pointer JSON (updated after"
+                + " _SNAPSHOT_SUMMARY.json on full BigQuery publish).")
+    String latestPointerGcs;
+
     @Override
     public Integer call() throws IOException, InterruptedException {
       BigQuerySnapshotLoader.Config config =
@@ -251,7 +279,8 @@ public final class SnapshotHelperMain {
               destBqLocation,
               DiscoverTablesFn.parseTableList(tables),
               skipBqLoad,
-              skipPublish);
+              skipPublish,
+              latestPointerGcs);
       String loaderProject = skipBqLoad ? null : config.destBqProjectId();
       SnapshotSummary summary = parent.loaderFactory.apply(loaderProject).loadAndPublish(config);
       parent.out.println(summary.toJson());
