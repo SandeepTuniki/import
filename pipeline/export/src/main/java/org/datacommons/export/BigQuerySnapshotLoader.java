@@ -122,6 +122,13 @@ public final class BigQuerySnapshotLoader {
             buildViewSql(config.destBqProjectId(), snapshotDataset, summary.tableName());
         bigQueryClient.createOrReplaceView(
             config.destBqProjectId(), latestDataset, summary.tableName(), viewSql);
+        LOG.info(
+            "Updated view {}.{}.{} -> {}.{}",
+            config.destBqProjectId(),
+            latestDataset,
+            summary.tableName(),
+            snapshotDataset,
+            summary.tableName());
       }
       LOG.info(
           "Updated {} views in {}.{}", summaries.size(), config.destBqProjectId(), latestDataset);

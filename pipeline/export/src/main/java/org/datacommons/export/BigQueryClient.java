@@ -33,11 +33,15 @@ import com.google.cloud.bigquery.ViewDefinition;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Thin BigQuery client for snapshot dataset creation, chunked Avro loads, row counts, and views.
  */
 public class BigQueryClient {
+
+  private static final Logger LOG = LoggerFactory.getLogger(BigQueryClient.class);
 
   static final int MAX_SOURCE_URIS_PER_LOAD_JOB = 10_000;
 
@@ -91,7 +95,10 @@ public class BigQueryClient {
     long totalBadRecords = 0L;
     List<String> jobIds = new ArrayList<>();
 
+    int totalBatches =
+        (uris.size() + MAX_SOURCE_URIS_PER_LOAD_JOB - 1) / MAX_SOURCE_URIS_PER_LOAD_JOB;
     for (int start = 0; start < uris.size(); start += MAX_SOURCE_URIS_PER_LOAD_JOB) {
+      int batchNum = (start / MAX_SOURCE_URIS_PER_LOAD_JOB) + 1;
       List<String> batch =
           uris.subList(start, Math.min(start + MAX_SOURCE_URIS_PER_LOAD_JOB, uris.size()));
       JobInfo.WriteDisposition writeDisposition =
@@ -107,6 +114,15 @@ public class BigQueryClient {
               .build();
       JobId jobId =
           JobId.newBuilder().setProject(projectId).setLocation(location).setRandomJob().build();
+      LOG.info(
+          "Starting BigQuery load batch {}/{} for {}.{}.{} ({} URIs, jobId={})",
+          batchNum,
+          totalBatches,
+          projectId,
+          datasetId,
+          tableName,
+          batch.size(),
+          jobId.getJob());
       Job done = bigQuery.create(JobInfo.newBuilder(config).setJobId(jobId).build()).waitFor();
       if (done == null || (done.getStatus() != null && done.getStatus().getError() != null)) {
         throw new IllegalStateException(
@@ -116,10 +132,27 @@ public class BigQueryClient {
                 + (done == null ? "job disappeared" : done.getStatus().getError()));
       }
       JobStatistics.LoadStatistics stats = done.getStatistics();
-      totalOutputRows +=
+      long batchOutputRows =
           stats != null && stats.getOutputRows() != null ? stats.getOutputRows() : 0L;
-      totalBadRecords +=
+      long batchBadRecords =
           stats != null && stats.getBadRecords() != null ? stats.getBadRecords() : 0L;
+      totalOutputRows += batchOutputRows;
+      totalBadRecords += batchBadRecords;
+      String completedJobId =
+          done.getJobId() != null && done.getJobId().getJob() != null
+              ? done.getJobId().getJob()
+              : jobId.getJob();
+      if (totalBatches > 1) {
+        LOG.info(
+            "Completed BigQuery load batch {}/{} for {}.{}.{} ({} rows, jobId={})",
+            batchNum,
+            totalBatches,
+            projectId,
+            datasetId,
+            tableName,
+            batchOutputRows,
+            completedJobId);
+      }
       if (done.getJobId() != null && done.getJobId().getJob() != null) {
         jobIds.add(done.getJobId().getJob());
       }
