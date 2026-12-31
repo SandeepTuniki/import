@@ -48,8 +48,8 @@ Create four least-privilege service accounts in `<PROJECT_ID>`:
 | `<HELPER_SA>` | `roles/bigquery.jobUser` | Project `<DEST_BQ_PROJECT_ID>` | Submit BigQuery load jobs. |
 | `<HELPER_SA>` | `roles/bigquery.dataEditor` | Project `<DEST_BQ_PROJECT_ID>` | Create timestamped datasets (`<prefix>_<snapshot_id>`) and update `<prefix>_latest` views dynamically. |
 | `<WORKER_SA>` | `roles/dataflow.worker` | Project `<PROJECT_ID>` | Execute Dataflow worker tasks. |
-| `<WORKER_SA>` | `roles/spanner.databaseReader` | Spanner DB `<SRC_SPANNER_DATABASE_ID>` | Read snapshot partitions from Cloud Spanner. |
-| `<WORKER_SA>` | `roles/storage.objectAdmin` | Bucket `<SNAPSHOT_BUCKET>` | Write Avro shards, markers, summaries, and Dataflow temp files. |
+| `<WORKER_SA>` | `roles/spanner.databaseReaderWithDataBoost` | Spanner DB `<SRC_SPANNER_DATABASE_ID>` | Read snapshot partitions from Cloud Spanner using Data Boost. |
+| `<WORKER_SA>` | `roles/storage.objectAdmin` | Bucket `<SNAPSHOT_BUCKET>` (and `<DATAFLOW_TMP_BUCKET>`, if separate) | Write Avro shards, markers, summaries, and Dataflow temp files. |
 | `<WORKER_SA>` | `roles/storage.objectViewer` | Bucket `<TEMPLATE_BUCKET>` | Read the Flex Template image/spec bucket if needed. |
 | `<SCHEDULER_SA>` | `roles/workflows.invoker` | Workflow `<WORKFLOW_NAME>` | Trigger scheduled workflow executions. |
 
@@ -100,7 +100,7 @@ Apply the lifecycle file with:
 gcloud storage buckets update gs://<SNAPSHOT_BUCKET> --lifecycle-file=lifecycle.json
 ```
 
-BigQuery datasets are created automatically in `<DEST_BQ_LOCATION>` (default `US`). If your snapshot GCS bucket is single-region instead of `US`, set `DEST_BQ_LOCATION` to match the bucket region because BigQuery Avro loads require matching locations.
+BigQuery datasets are created automatically in `<DEST_BQ_LOCATION>` (default `US`). Regional US GCS buckets (such as `us-central1`) load directly into the `US` multi-region BigQuery dataset with no cross-region egress cost. Change `DEST_BQ_LOCATION` only when operating outside the `US` multi-region (for example, `EU` or a non-US single region matching your bucket).
 
 ## Build and deploy
 
@@ -112,9 +112,11 @@ All deployment steps are manual.
    gcloud builds submit \
      --project=<PROJECT_ID> \
      --config=pipeline/export/cloudbuild.yaml \
-     --substitutions=_VERSION=<VERSION>,_TAG=<OPTIONAL_TAG>,_TEMPLATE_BUCKET=<TEMPLATE_BUCKET>,_IMAGE_GCR_PATH=<IMAGE_GCR_PATH> \
+     --substitutions=_VERSION=<VERSION>,_TEMPLATE_BUCKET=<TEMPLATE_BUCKET>,_IMAGE_GCR_PATH=<IMAGE_GCR_PATH> \
      .
    ```
+
+   Optionally add `_TAG=<ALIAS_TAG>` (for example, `stable`) to promote an alias tag alongside `<VERSION>`.
 
 2. Create or update the helper Cloud Run Job using the same image built in step 1:
 
