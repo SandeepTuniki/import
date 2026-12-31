@@ -36,8 +36,9 @@ Create four least-privilege service accounts in `<PROJECT_ID>`:
 
 | Service account | Role | Scope | Purpose |
 | --- | --- | --- | --- |
-| `<WORKFLOW_SA>` | `roles/workflowexecutions.viewer` | Project `<PROJECT_ID>` | List active executions for overlap checks. |
+| `<WORKFLOW_SA>` | `roles/workflows.viewer` | Project `<PROJECT_ID>` | List active executions for overlap checks. |
 | `<WORKFLOW_SA>` | `roles/run.jobsExecutorWithOverrides` | Cloud Run Job `<HELPER_JOB_NAME>` | Run `pick-time` and `load-and-publish` with container argument overrides. |
+| `<WORKFLOW_SA>` | `roles/run.viewer` | Cloud Run Job `<HELPER_JOB_NAME>` | Poll Cloud Run Job executions to completion. |
 | `<WORKFLOW_SA>` | `roles/dataflow.developer` | Project `<PROJECT_ID>` | Launch, poll, and cancel Dataflow jobs. |
 | `<WORKFLOW_SA>` | `roles/iam.serviceAccountUser` | Service account `<WORKER_SA>` | Attach `<WORKER_SA>` to Dataflow jobs. |
 | `<WORKFLOW_SA>` | `roles/storage.objectViewer` | Bucket `<SNAPSHOT_BUCKET>` | Read `_LATEST_SNAPSHOT.json` and per-run `pick.json`. |
@@ -52,7 +53,7 @@ Create four least-privilege service accounts in `<PROJECT_ID>`:
 | `<WORKER_SA>` | `roles/storage.objectViewer` | Bucket `<TEMPLATE_BUCKET>` | Read the Flex Template image/spec bucket if needed. |
 | `<SCHEDULER_SA>` | `roles/workflows.invoker` | Workflow `<WORKFLOW_NAME>` | Trigger scheduled workflow executions. |
 
-`roles/bigquery.dataEditor` must be granted at the `<DEST_BQ_PROJECT_ID>` project level (not only on an existing dataset) because each snapshot creates a brand-new timestamped dataset. Similarly, `roles/run.jobsExecutorWithOverrides` is required instead of `roles/run.invoker` because the workflow passes `--outputFile`, `--snapshotId`, and other CLI flags via `containerOverrides`.
+`roles/bigquery.dataEditor` must be granted at the `<DEST_BQ_PROJECT_ID>` project level (not only on an existing dataset) because each snapshot creates a brand-new timestamped dataset. Similarly, `roles/run.jobsExecutorWithOverrides` is required instead of `roles/run.invoker` because the workflow passes `--outputFile`, `--snapshotId`, and other CLI flags via `containerOverrides`, and `roles/run.viewer` is required so the Workflows connector can poll Cloud Run Job executions to completion.
 
 ## Storage and BigQuery setup
 

@@ -31,19 +31,26 @@
 main:
   params: [args]
   steps:
+    - resolve_raw_args:
+        assign:
+          - raw_args: {}
+    - maybe_use_args:
+        switch:
+          - condition: ${default(args, null) != null}
+            assign:
+              - raw_args: ${args}
     - init:
         assign:
-          - raw_args: ${default(args, {})}
           - project_id: '${sys.get_env("PROJECT_ID")}'
           - location: '${sys.get_env("LOCATION")}'
           - src_spanner_project_id: '${sys.get_env("SRC_SPANNER_PROJECT_ID")}'
           - src_spanner_instance_id: '${sys.get_env("SRC_SPANNER_INSTANCE_ID")}'
           - src_spanner_database_id: '${sys.get_env("SRC_SPANNER_DATABASE_ID")}'
           - raw_gcs_base_prefix: '${sys.get_env("GCS_BASE_PREFIX")}'
-          - raw_temp_location: '${default(sys.get_env("TEMP_LOCATION"), "")}'
+          - raw_temp_location: '${sys.get_env("TEMP_LOCATION", "")}'
           - dest_bq_project_id: '${sys.get_env("DEST_BQ_PROJECT_ID")}'
           - dest_bq_dataset_prefix: '${sys.get_env("DEST_BQ_DATASET_PREFIX")}'
-          - dest_bq_location: '${default(sys.get_env("DEST_BQ_LOCATION"), "US")}'
+          - dest_bq_location: '${sys.get_env("DEST_BQ_LOCATION", "US")}'
           - flex_template_gcs: '${sys.get_env("FLEX_TEMPLATE_GCS")}'
           - worker_service_account: '${sys.get_env("WORKER_SERVICE_ACCOUNT")}'
           - subnetwork: '${sys.get_env("SUBNETWORK")}'
@@ -306,7 +313,11 @@ main:
                     - record_launched_job:
                         assign:
                           - launched_job_id: '${string(launch_resp.job.id)}'
-                          - launched_jobs: '${list.concat(launched_jobs, [{"tier": tier_spec.tier, "jobId": launched_job_id, "jobName": job_name}])}'
+                          - job_entry:
+                              tier: ${tier_spec.tier}
+                              jobId: ${launched_job_id}
+                              jobName: ${job_name}
+                          - launched_jobs: ${list.concat(launched_jobs, [job_entry])}
                     - log_launched_job:
                         call: sys.log
                         args:
@@ -335,8 +346,8 @@ main:
         assign:
           - active_jobs: ${launched_jobs}
           - done_job_ids: {}
+          - poll_errors_by_job: {}
           - poll_start_time: ${sys.now()}
-          - consecutive_poll_errors: 0
           - max_poll_errors: 5
 
     - poll_loop:
@@ -383,29 +394,30 @@ main:
                           projectId: ${project_id}
                           location: ${location}
                           jobId: ${job.jobId}
-                          view: "JOB_VIEW_SUMMARY"
                           query:
+                            view: "JOB_VIEW_SUMMARY"
                             fields: "id,currentState"
                         result: job_status
                     - reset_poll_errors:
                         assign:
-                          - consecutive_poll_errors: 0
+                          - poll_errors_by_job[job.jobId]: 0
                           - poll_succeeded: true
                 except:
                   as: poll_err
                   steps:
                     - inc_poll_errors:
                         assign:
-                          - consecutive_poll_errors: ${consecutive_poll_errors + 1}
+                          - job_poll_errors: ${default(map.get(poll_errors_by_job, job.jobId), 0) + 1}
+                          - poll_errors_by_job[job.jobId]: ${job_poll_errors}
                           - poll_succeeded: false
                     - log_poll_warning:
                         call: sys.log
                         args:
-                          text: '${"Transient Dataflow poll error (" + string(consecutive_poll_errors) + "/" + string(max_poll_errors) + ") for tier=" + job.tier + " jobId=" + job.jobId + ": " + json.encode_to_string(poll_err)}'
+                          text: '${"Transient Dataflow poll error (" + string(job_poll_errors) + "/" + string(max_poll_errors) + ") for tier=" + job.tier + " jobId=" + job.jobId + ": " + json.encode_to_string(poll_err)}'
                           severity: WARNING
                     - fail_if_too_many_poll_errors:
                         switch:
-                          - condition: ${consecutive_poll_errors >= max_poll_errors}
+                          - condition: ${job_poll_errors >= max_poll_errors}
                             steps:
                               - collect_poll_failure_targets:
                                   call: collect_other_active_jobs
@@ -592,6 +604,12 @@ read_gcs_json:
     - build_url:
         assign:
           - object_name: ${text.substring(no_scheme, len(bucket) + 1, len(no_scheme))}
+    - validate_object_name:
+        switch:
+          - condition: '${object_name == ""}'
+            raise: '${"Incomplete GCS URI: " + gcs_uri}'
+    - assemble_media_url:
+        assign:
           - media_url: '${"https://storage.googleapis.com/storage/v1/b/" + text.url_encode(bucket) + "/o/" + text.url_encode(object_name) + "?alt=media"}'
     - fetch_object:
         try:
@@ -697,16 +715,35 @@ build_export_tiers:
     - maybe_add_observation_tier:
         switch:
           - condition: '${default(map.get(exclude_set, "observation"), false) == false}'
-            assign:
-              - tiers: '${list.concat(tiers, [{"tier": "observation", "maxWorkers": 90, "tables": "Observation", "excludeTables": ""}])}'
+            steps:
+              - make_observation_tier:
+                  assign:
+                    - observation_tier:
+                        tier: "observation"
+                        maxWorkers: 90
+                        tables: "Observation"
+                        excludeTables: ""
+                    - tiers: ${list.concat(tiers, [observation_tier])}
     - maybe_add_timeseries_tier:
         switch:
           - condition: '${default(map.get(exclude_set, "timeseries"), false) == false}'
-            assign:
-              - tiers: '${list.concat(tiers, [{"tier": "timeseries", "maxWorkers": 32, "tables": "TimeSeries", "excludeTables": ""}])}'
+            steps:
+              - make_timeseries_tier:
+                  assign:
+                    - timeseries_tier:
+                        tier: "timeseries"
+                        maxWorkers: 32
+                        tables: "TimeSeries"
+                        excludeTables: ""
+                    - tiers: ${list.concat(tiers, [timeseries_tier])}
     - add_other_tier:
         assign:
-          - tiers: '${list.concat(tiers, [{"tier": "other", "maxWorkers": 16, "tables": "", "excludeTables": tier3_excludes_csv}])}'
+          - other_tier:
+              tier: "other"
+              maxWorkers: 16
+              tables: ""
+              excludeTables: ${tier3_excludes_csv}
+          - tiers: ${list.concat(tiers, [other_tier])}
     - return_default_tiers:
         return:
           resolvedTables: ""
