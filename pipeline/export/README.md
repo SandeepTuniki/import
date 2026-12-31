@@ -8,7 +8,7 @@ The pipeline runs as one Cloud Workflows execution ([kg-snapshot-workflow.yaml](
 
 1. **Overlap check:** Lists active executions of the same workflow and exits with `SKIPPED_CONCURRENT` if another execution is already running.
 2. **Timestamp resolution:** Invokes the helper Cloud Run Job (`SnapshotHelperMain pick-time`), compares against `_LATEST_SNAPSHOT.json`, and exits with `NO_NEW_DATA` when no new `SUCCESS` ingestion completed.
-3. **Three-tier Dataflow export:** Launches `SpannerExporterMain` Flex Template jobs sized per table class (`Observation`: 90 workers, `TimeSeries`: 32 workers, remaining tables: 16 workers; or one `custom` job with 32 workers when `tables` is set) using `n2-standard-4` private-IP workers. If any job fails or the 8-hour deadline expires, the workflow cancels all active sibling jobs before failing.
+3. **Three-tier Dataflow export:** Always launches three `SpannerExporterMain` Flex Template jobs (`Observation`: 90 workers, `TimeSeries`: 32 workers, remaining tables: 16 workers) using `n2-standard-4` private-IP workers. If any job fails or the 8-hour deadline expires, the workflow cancels all active sibling jobs before failing.
 4. **Validation and publish:** Invokes the helper Cloud Run Job (`SnapshotHelperMain load-and-publish`) to verify `_SUCCESS` and `_TABLE_EXPORT_SUMMARY.json`, load Avro shards into `<DEST_BQ_DATASET_PREFIX>_<snapshot_id>`, update `<DEST_BQ_DATASET_PREFIX>_latest` views, write `_SNAPSHOT_SUMMARY.json`, and then update `_LATEST_SNAPSHOT.json`.
 
 A single distroless Java 17 image powers both Dataflow and Cloud Run. Cloud Build only builds and smoke-checks the image; it never deploys live jobs or workflows automatically.
@@ -171,18 +171,12 @@ Configure three Cloud Monitoring alerts for production operations:
 
 ## Manual runs
 
-Pass optional JSON arguments to override workflow defaults:
+The workflow only runs full snapshots and accepts two optional runtime arguments. For partial-table exports, skipping BigQuery load/publish, or custom polling intervals, use `pipeline/scripts/run_snapshot.sh`.
 
 | Arg | Type | Default | Behavior |
 | --- | --- | --- | --- |
 | `snapshotTime` | string | `""` | Explicit RFC3339 read timestamp override. |
 | `force` | bool | `false` | Export even when no new `SUCCESS` ingestion exists. |
-| `tables` | string | `""` | Comma-separated table subset (forces `skipPublish=true`). |
-| `excludeTables` | string | `""` | Comma-separated tables to exclude (forces `skipPublish=true`). |
-| `skipBqLoad` | bool | `false` | Validate GCS exports only; skip BigQuery load and views. |
-| `skipPublish` | bool | `false` | Skip `_latest` views, summary receipt, and pointer update. |
-| `pollIntervalSeconds` | int | `60` | Dataflow status polling interval in seconds. |
-| `deadlineSeconds` | int | `28800` | Hard Dataflow polling deadline in seconds (8 hours). |
 
 Common manual commands:
 
@@ -193,13 +187,7 @@ gcloud workflows run <WORKFLOW_NAME> \
   --location=<LOCATION> \
   --data='{"force":true}'
 
-# Partial test export (automatically forces skipPublish=true)
-gcloud workflows run <WORKFLOW_NAME> \
-  --project=<PROJECT_ID> \
-  --location=<LOCATION> \
-  --data='{"force":true,"tables":"Node,Edge","skipBqLoad":true}'
-
-# Export at an explicit historical timestamp
+# Full snapshot at an explicit historical timestamp
 gcloud workflows run <WORKFLOW_NAME> \
   --project=<PROJECT_ID> \
   --location=<LOCATION> \

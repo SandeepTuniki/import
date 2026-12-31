@@ -1,32 +1,13 @@
-# Cloud Workflows orchestration for scheduled and manual Cloud Spanner KG snapshots.
+# Cloud Workflows orchestration for full Cloud Spanner KG snapshots.
+# For partial-table or debug runs, use pipeline/scripts/run_snapshot.sh.
 #
-# Required environment variables:
-#   PROJECT_ID                GCP project hosting this workflow, Dataflow jobs, and helper job.
-#   LOCATION                  GCP region (e.g., us-central1).
-#   SRC_SPANNER_PROJECT_ID    Source Cloud Spanner project ID.
-#   SRC_SPANNER_INSTANCE_ID   Source Cloud Spanner instance ID.
-#   SRC_SPANNER_DATABASE_ID   Source Cloud Spanner database ID.
-#   GCS_BASE_PREFIX           Base GCS prefix (<prefix>/<snapshotId>/tables/).
-#   DEST_BQ_PROJECT_ID        Destination BigQuery project ID.
-#   DEST_BQ_DATASET_PREFIX    Destination BigQuery dataset prefix (<prefix>_<id>, <prefix>_latest).
-#   FLEX_TEMPLATE_GCS         GCS URI of the Dataflow Flex Template spec JSON.
-#   WORKER_SERVICE_ACCOUNT    Service account email for Dataflow workers.
-#   SUBNETWORK                Full VPC subnetwork URL for private-IP Dataflow workers.
-#   HELPER_JOB_NAME           Cloud Run Job name running SnapshotHelperMain.
-#
-# Optional environment variables:
-#   TEMP_LOCATION             Dataflow temp GCS path (default: <GCS_BASE_PREFIX>/_dataflow_tmp).
-#   DEST_BQ_LOCATION          BigQuery dataset/load location (default: US).
-#
-# Optional runtime args:
-#   snapshotTime              Explicit RFC3339 snapshot timestamp override.
-#   force                     Export even if no new SUCCESS ingestion occurred (default: false).
-#   tables                    Comma-separated table subset (forces skipPublish=true).
-#   excludeTables             Comma-separated tables to exclude (forces skipPublish=true).
-#   skipBqLoad                Validate GCS exports only without loading BigQuery (default: false).
-#   skipPublish               Skip _latest views, summary, and pointer updates (default: false).
-#   pollIntervalSeconds       Dataflow poll interval in seconds (default: 60).
-#   deadlineSeconds           Hard Dataflow polling deadline in seconds (default: 28800 / 8h).
+# Required env vars:
+#   PROJECT_ID, LOCATION, SRC_SPANNER_PROJECT_ID, SRC_SPANNER_INSTANCE_ID,
+#   SRC_SPANNER_DATABASE_ID, GCS_BASE_PREFIX, DEST_BQ_PROJECT_ID,
+#   DEST_BQ_DATASET_PREFIX, FLEX_TEMPLATE_GCS, WORKER_SERVICE_ACCOUNT,
+#   SUBNETWORK, HELPER_JOB_NAME
+# Optional env vars: TEMP_LOCATION (default: <GCS_BASE_PREFIX>/_dataflow_tmp), DEST_BQ_LOCATION (default: US)
+# Optional runtime args: snapshotTime (RFC3339 override), force (default: false)
 
 main:
   params: [args]
@@ -46,147 +27,104 @@ main:
           - src_spanner_project_id: '${sys.get_env("SRC_SPANNER_PROJECT_ID")}'
           - src_spanner_instance_id: '${sys.get_env("SRC_SPANNER_INSTANCE_ID")}'
           - src_spanner_database_id: '${sys.get_env("SRC_SPANNER_DATABASE_ID")}'
-          - raw_gcs_base_prefix: '${sys.get_env("GCS_BASE_PREFIX")}'
-          - raw_temp_location: '${sys.get_env("TEMP_LOCATION", "")}'
           - dest_bq_project_id: '${sys.get_env("DEST_BQ_PROJECT_ID")}'
           - dest_bq_dataset_prefix: '${sys.get_env("DEST_BQ_DATASET_PREFIX")}'
           - dest_bq_location: '${sys.get_env("DEST_BQ_LOCATION", "US")}'
           - flex_template_gcs: '${sys.get_env("FLEX_TEMPLATE_GCS")}'
           - worker_service_account: '${sys.get_env("WORKER_SERVICE_ACCOUNT")}'
           - subnetwork: '${sys.get_env("SUBNETWORK")}'
-          - helper_job_name: '${sys.get_env("HELPER_JOB_NAME")}'
-          - workflow_id: '${sys.get_env("GOOGLE_CLOUD_WORKFLOW_ID")}'
+          - helper_job_resource: '${"projects/" + project_id + "/locations/" + location + "/jobs/" + sys.get_env("HELPER_JOB_NAME")}'
+          - workflow_parent: '${"projects/" + project_id + "/locations/" + location + "/workflows/" + sys.get_env("GOOGLE_CLOUD_WORKFLOW_ID")}'
           - self_execution_id: '${sys.get_env("GOOGLE_CLOUD_WORKFLOW_EXECUTION_ID")}'
+          - temp_location: '${sys.get_env("TEMP_LOCATION", "")}'
           - snapshot_time_override: '${string(default(map.get(raw_args, "snapshotTime"), ""))}'
           - force: '${text.to_lower(string(default(map.get(raw_args, "force"), false))) == "true"}'
-          - tables: '${string(default(map.get(raw_args, "tables"), ""))}'
-          - exclude_tables: '${string(default(map.get(raw_args, "excludeTables"), ""))}'
-          - skip_bq_load: '${text.to_lower(string(default(map.get(raw_args, "skipBqLoad"), false))) == "true"}'
-          - skip_publish: '${text.to_lower(string(default(map.get(raw_args, "skipPublish"), false))) == "true"}'
-          - poll_interval_seconds: ${int(default(map.get(raw_args, "pollIntervalSeconds"), 60))}
-          - deadline_seconds: ${int(default(map.get(raw_args, "deadlineSeconds"), 28800))}
-          - helper_job_resource: '${"projects/" + project_id + "/locations/" + location + "/jobs/" + helper_job_name}'
-          - workflow_parent: '${"projects/" + project_id + "/locations/" + location + "/workflows/" + workflow_id}'
-
-    - validate_timing_args:
+          - poll_interval_seconds: 60
+          - deadline_seconds: 28800
+          - max_poll_errors: 5
+          - tier_plan:
+              - {tier: "observation", maxWorkers: 90, tables: "Observation", excludeTables: ""}
+              - {tier: "timeseries", maxWorkers: 32, tables: "TimeSeries", excludeTables: ""}
+              - {tier: "other", maxWorkers: 16, tables: "", excludeTables: "Observation,TimeSeries"}
+    - strip_base_prefix:
+        call: strip_trailing_slashes
+        args:
+          value: '${sys.get_env("GCS_BASE_PREFIX")}'
+        result: gcs_base_prefix
+    - derive_paths:
+        assign:
+          - latest_pointer_uri: '${gcs_base_prefix + "/_LATEST_SNAPSHOT.json"}'
+          - pick_output_uri: '${gcs_base_prefix + "/_workflow_runs/" + self_execution_id + "/pick.json"}'
+    - default_temp_location:
         switch:
-          - condition: ${poll_interval_seconds < 1 or deadline_seconds < 1}
-            raise: '${"pollIntervalSeconds and deadlineSeconds must be positive integers; got pollIntervalSeconds=" + string(poll_interval_seconds) + ", deadlineSeconds=" + string(deadline_seconds)}'
-
-    - normalize_prefixes:
-        steps:
-          - strip_base_prefix:
-              call: strip_trailing_slashes
-              args:
-                value: ${raw_gcs_base_prefix}
-              result: gcs_base_prefix
-          - resolve_temp_location:
-              switch:
-                - condition: ${raw_temp_location != ""}
-                  assign:
-                    - temp_location: ${raw_temp_location}
-                - condition: true
-                  assign:
-                    - temp_location: '${gcs_base_prefix + "/_dataflow_tmp"}'
-          - derive_pointer_and_pick_uris:
-              assign:
-                - latest_pointer_gcs: '${gcs_base_prefix + "/_LATEST_SNAPSHOT.json"}'
-                - pick_output_uri: '${gcs_base_prefix + "/_workflow_runs/" + self_execution_id + "/pick.json"}'
-
-    - normalize_dest_bq_location:
+          - condition: ${temp_location == ""}
+            assign:
+              - temp_location: '${gcs_base_prefix + "/_dataflow_tmp"}'
+    - default_bq_location:
         switch:
           - condition: ${dest_bq_location == ""}
             assign:
               - dest_bq_location: "US"
 
-    # Skip overlapping runs by querying active executions of this workflow (ignoring self).
-    - check_overlap:
-        steps:
-          - list_active_executions:
-              call: googleapis.workflowexecutions.v1.projects.locations.workflows.executions.list
-              args:
-                parent: ${workflow_parent}
-                filter: 'state="ACTIVE"'
-              result: active_exec_resp
-          - filter_other_executions:
-              assign:
-                - other_active: []
-          - collect_others:
-              for:
-                value: exec_item
-                in: ${default(map.get(active_exec_resp, "executions"), [])}
-                steps:
-                  - extract_exec_id:
-                      assign:
-                        - exec_parts: ${text.split(exec_item.name, "/")}
-                        - exec_id: ${exec_parts[len(exec_parts) - 1]}
-                  - append_if_other:
-                      switch:
-                        - condition: ${exec_id != self_execution_id}
-                          assign:
-                            - other_active: ${list.concat(other_active, [exec_id])}
-          - skip_if_overlapping:
-              switch:
-                - condition: ${len(other_active) > 0}
-                  steps:
-                    - log_overlap:
-                        call: sys.log
-                        args:
-                          text: '${"Skipping workflow execution " + self_execution_id + " because active execution(s) are already running: " + json.encode_to_string(other_active)}'
-                          severity: WARNING
-                    - return_skipped:
-                        return:
-                          status: "SKIPPED_CONCURRENT"
-                          activeExecutions: ${other_active}
-
-    # Protect _latest views and _LATEST_SNAPSHOT.json whenever a table subset or exclusion is used.
-    - partial_snapshot_guard:
+    # Skip if another execution of this workflow is already ACTIVE (ignoring self).
+    - list_active_executions:
+        call: googleapis.workflowexecutions.v1.projects.locations.workflows.executions.list
+        args:
+          parent: ${workflow_parent}
+          filter: 'state="ACTIVE"'
+        result: active_exec_resp
+    - init_other_active:
+        assign:
+          - other_active: []
+    - collect_others:
+        for:
+          value: exec_item
+          in: ${default(map.get(active_exec_resp, "executions"), [])}
+          steps:
+            - check_exec_id:
+                assign:
+                  - exec_parts: ${text.split(exec_item.name, "/")}
+                  - exec_id: ${exec_parts[len(exec_parts) - 1]}
+            - append_other:
+                switch:
+                  - condition: ${exec_id != self_execution_id}
+                    assign:
+                      - other_active: ${list.concat(other_active, [exec_id])}
+    - skip_if_overlapping:
         switch:
-          - condition: ${(tables != "" or exclude_tables != "") and not skip_publish}
+          - condition: ${len(other_active) > 0}
             steps:
-              - force_skip_publish:
-                  assign:
-                    - skip_publish: true
-              - log_partial_guard:
+              - log_overlap:
                   call: sys.log
                   args:
-                    text: '${"Partial snapshot requested (tables=" + tables + ", excludeTables=" + exclude_tables + "); forcing skipPublish=true to protect _latest views and _LATEST_SNAPSHOT.json."}'
-                    severity: INFO
+                    text: '${"Skipping " + self_execution_id + "; active execution(s): " + json.encode_to_string(other_active)}'
+                    severity: WARNING
+              - return_skipped:
+                  return:
+                    status: "SKIPPED_CONCURRENT"
+                    activeExecutions: ${other_active}
 
-    # Build tier plan before launching anything so empty table selections fail fast.
-    - build_tier_plan:
-        call: build_export_tiers
-        args:
-          tables: ${tables}
-          exclude_tables: ${exclude_tables}
-        result: tier_plan_result
-
-    - unpack_tier_plan:
-        assign:
-          - tier_plan: ${tier_plan_result.tiers}
-          - resolved_tables: ${tier_plan_result.resolvedTables}
-
-    # Read previous published snapshot timestamp for skip-when-unchanged checks (tolerate 404).
-    - load_last_snapshot_time:
+    # Best-effort read of previous published snapshot timestamp for skip-when-unchanged checks.
+    - init_last_snapshot_time:
         assign:
           - last_snapshot_time: ""
-    - maybe_fetch_latest_pointer:
+    - maybe_fetch_pointer:
         switch:
           - condition: ${not force and snapshot_time_override == ""}
             steps:
               - fetch_pointer:
                   call: read_gcs_json
                   args:
-                    gcs_uri: ${latest_pointer_gcs}
+                    gcs_uri: ${latest_pointer_uri}
                     allow_not_found: true
                   result: pointer_doc
-              - extract_pointer_time:
+              - extract_pointer_ts:
                   switch:
                     - condition: ${pointer_doc != null}
                       assign:
                         - last_snapshot_time: '${string(default(map.get(pointer_doc, "snapshot_time_utc"), ""))}'
 
-    # Step 1: Resolve a consistent Spanner snapshot timestamp via Cloud Run Job.
+    # Step 1: Resolve snapshot timestamp via helper Cloud Run Job.
     - build_pick_args:
         assign:
           - pick_args:
@@ -198,22 +136,21 @@ main:
               - '${"--srcSpannerInstanceId=" + src_spanner_instance_id}'
               - '${"--srcSpannerDatabaseId=" + src_spanner_database_id}'
               - '${"--outputFile=" + pick_output_uri}'
-    - append_pick_snapshot_time:
+    - add_pick_snapshot_time:
         switch:
           - condition: ${snapshot_time_override != ""}
             assign:
               - pick_args: ${list.concat(pick_args, ["--snapshotTime=" + snapshot_time_override])}
-    - append_pick_last_snapshot_time:
+    - add_pick_last_snapshot_time:
         switch:
           - condition: ${last_snapshot_time != ""}
             assign:
               - pick_args: ${list.concat(pick_args, ["--lastSnapshotTime=" + last_snapshot_time])}
-    - append_pick_force:
+    - add_pick_force:
         switch:
           - condition: ${force}
             assign:
               - pick_args: ${list.concat(pick_args, ["--force"])}
-
     - run_pick_time_job:
         call: googleapis.run.v2.projects.locations.jobs.run
         args:
@@ -222,17 +159,13 @@ main:
             overrides:
               containerOverrides:
                 - args: ${pick_args}
-          connector_params:
-            timeout: 1800
-        result: pick_job_resp
-
+          connector_params: {timeout: 1800}
     - read_pick_result:
         call: read_gcs_json
         args:
           gcs_uri: ${pick_output_uri}
           allow_not_found: false
         result: pick_result
-
     - check_pick_status:
         switch:
           - condition: '${default(map.get(pick_result, "status"), "") == "NO_NEW_DATA"}'
@@ -247,24 +180,16 @@ main:
                     status: "NO_NEW_DATA"
                     reason: '${string(default(map.get(pick_result, "reason"), ""))}'
           - condition: '${default(map.get(pick_result, "status"), "") != "READY"}'
-            raise: '${"Unexpected pick-time status in " + pick_output_uri + ": " + json.encode_to_string(pick_result)}'
-
-    - extract_snapshot_metadata:
+            raise: '${"Unexpected pick-time status: " + json.encode_to_string(pick_result)}'
+    - extract_snapshot_meta:
         assign:
           - snapshot_id: '${string(pick_result.snapshot_id)}'
           - snapshot_time_utc: '${string(pick_result.snapshot_time_utc)}'
           - snapshot_gcs_prefix: '${gcs_base_prefix + "/" + snapshot_id}'
-          - sanitized_snapshot_id: '${text.to_lower(text.replace_all(text.replace_all(snapshot_id, "_", "-"), ".", "-"))}'
+          - sanitized_id: '${text.to_lower(text.replace_all(text.replace_all(snapshot_id, "_", "-"), ".", "-"))}'
           - launched_jobs: []
 
-    - log_resolved_snapshot:
-        call: sys.log
-        args:
-          text: '${"Resolved snapshot_id=" + snapshot_id + " snapshot_time_utc=" + snapshot_time_utc + " dest=" + snapshot_gcs_prefix}'
-          severity: INFO
-
-    # Step 2: Launch 3-tier Dataflow Flex Template jobs (or single custom tier).
-    # If a later tier fails to launch, cancel already-launched siblings before failing.
+    # Step 2: Launch 3 fixed Dataflow Flex Template tiers; cancel siblings on launch error.
     - launch_export_jobs:
         try:
           steps:
@@ -275,7 +200,7 @@ main:
                   steps:
                     - build_job_params:
                         assign:
-                          - job_name: '${"spanner-export-" + tier_spec.tier + "-" + sanitized_snapshot_id}'
+                          - job_name: '${"spanner-export-" + tier_spec.tier + "-" + sanitized_id}'
                           - job_params:
                               srcSpannerProjectId: ${src_spanner_project_id}
                               srcSpannerInstanceId: ${src_spanner_instance_id}
@@ -318,65 +243,42 @@ main:
                               jobId: ${launched_job_id}
                               jobName: ${job_name}
                           - launched_jobs: ${list.concat(launched_jobs, [job_entry])}
-                    - log_launched_job:
+                    - log_launched:
                         call: sys.log
                         args:
-                          text: '${"Launched Dataflow job tier=" + tier_spec.tier + " jobName=" + job_name + " jobId=" + launched_job_id + " maxWorkers=" + string(tier_spec.maxWorkers)}'
+                          text: '${"Launched tier=" + tier_spec.tier + " jobId=" + launched_job_id + " maxWorkers=" + string(tier_spec.maxWorkers)}'
                           severity: INFO
         except:
           as: launch_err
           steps:
-            - cancel_on_launch_failure:
-                call: cancel_active_jobs
+            - cancel_on_launch_err:
+                call: abort_and_cancel
                 args:
                   project_id: ${project_id}
                   location: ${location}
                   jobs_to_cancel: ${launched_jobs}
-                result: launch_cancel_outcomes
-            - log_launch_failure:
-                call: sys.log
-                args:
-                  text: '${"Failed to launch Dataflow export job(s): " + json.encode_to_string(launch_err) + " | Sibling cancellations: " + json.encode_to_string(launch_cancel_outcomes)}'
-                  severity: ERROR
-            - raise_launch_failure:
-                raise: '${"Failed to launch Dataflow export job(s): " + json.encode_to_string(launch_err) + " | Sibling cancellations: " + json.encode_to_string(launch_cancel_outcomes)}'
+                  reason: '${"Failed to launch Dataflow job(s): " + json.encode_to_string(launch_err)}'
 
-    # Poll all launched Dataflow jobs until done, terminal failure, or hard deadline.
+    # Poll until all jobs finish, any job fails, or the 8h deadline expires.
     - init_poll:
         assign:
           - active_jobs: ${launched_jobs}
           - done_job_ids: {}
           - poll_errors_by_job: {}
-          - poll_start_time: ${sys.now()}
-          - max_poll_errors: 5
-
+          - poll_start: ${sys.now()}
     - poll_loop:
         switch:
           - condition: ${len(active_jobs) == 0}
             next: run_load_and_publish
-
     - check_deadline:
-        assign:
-          - elapsed_seconds: ${int(sys.now() - poll_start_time)}
-    - handle_deadline:
         switch:
-          - condition: ${elapsed_seconds >= deadline_seconds}
-            steps:
-              - log_deadline_error:
-                  call: sys.log
-                  args:
-                    text: '${"Dataflow polling exceeded deadline of " + string(deadline_seconds) + "s (elapsed=" + string(elapsed_seconds) + "s). Active jobs: " + json.encode_to_string(active_jobs)}'
-                    severity: ERROR
-              - cancel_deadline_jobs:
-                  call: cancel_active_jobs
-                  args:
-                    project_id: ${project_id}
-                    location: ${location}
-                    jobs_to_cancel: ${active_jobs}
-                  result: deadline_cancel_outcomes
-              - raise_deadline:
-                  raise: '${"Dataflow export timed out after " + string(elapsed_seconds) + "s (deadline=" + string(deadline_seconds) + "s). Cancelled active jobs: " + json.encode_to_string(deadline_cancel_outcomes)}'
-
+          - condition: ${int(sys.now() - poll_start) >= deadline_seconds}
+            call: abort_and_cancel
+            args:
+              project_id: ${project_id}
+              location: ${location}
+              jobs_to_cancel: ${active_jobs}
+              reason: '${"Dataflow polling exceeded " + string(deadline_seconds) + "s deadline (elapsed=" + string(int(sys.now() - poll_start)) + "s)"}'
     - poll_once:
         assign:
           - remaining_jobs: []
@@ -394,65 +296,56 @@ main:
                           projectId: ${project_id}
                           location: ${location}
                           jobId: ${job.jobId}
-                          query:
-                            view: "JOB_VIEW_SUMMARY"
-                            fields: "id,currentState"
+                          query: {view: "JOB_VIEW_SUMMARY", fields: "id,currentState"}
                         result: job_status
-                    - reset_poll_errors:
+                    - reset_job_errors:
                         assign:
                           - poll_errors_by_job[job.jobId]: 0
-                          - poll_succeeded: true
+                          - poll_ok: true
                 except:
                   as: poll_err
                   steps:
-                    - inc_poll_errors:
+                    - inc_job_errors:
                         assign:
-                          - job_poll_errors: ${default(map.get(poll_errors_by_job, job.jobId), 0) + 1}
-                          - poll_errors_by_job[job.jobId]: ${job_poll_errors}
-                          - poll_succeeded: false
-                    - log_poll_warning:
+                          - job_err_count: ${default(map.get(poll_errors_by_job, job.jobId), 0) + 1}
+                          - poll_errors_by_job[job.jobId]: ${job_err_count}
+                          - poll_ok: false
+                    - log_poll_warn:
                         call: sys.log
                         args:
-                          text: '${"Transient Dataflow poll error (" + string(job_poll_errors) + "/" + string(max_poll_errors) + ") for tier=" + job.tier + " jobId=" + job.jobId + ": " + json.encode_to_string(poll_err)}'
+                          text: '${"Poll error (" + string(job_err_count) + "/" + string(max_poll_errors) + ") tier=" + job.tier + " jobId=" + job.jobId + ": " + json.encode_to_string(poll_err)}'
                           severity: WARNING
-                    - fail_if_too_many_poll_errors:
+                    - abort_if_max_poll_errors:
                         switch:
-                          - condition: ${job_poll_errors >= max_poll_errors}
+                          - condition: ${job_err_count >= max_poll_errors}
                             steps:
-                              - collect_poll_failure_targets:
-                                  call: collect_other_active_jobs
+                              - list_poll_targets:
+                                  call: other_active_jobs
                                   args:
                                     active_jobs: ${active_jobs}
                                     done_job_ids: ${done_job_ids}
                                     exclude_job_id: ""
-                                  result: poll_cancel_targets
-                              - cancel_after_poll_errors:
-                                  call: cancel_active_jobs
+                                  result: poll_targets
+                              - fail_poll_errors:
+                                  call: abort_and_cancel
                                   args:
                                     project_id: ${project_id}
                                     location: ${location}
-                                    jobs_to_cancel: ${poll_cancel_targets}
-                                  result: poll_cancel_outcomes
-                              - log_poll_abort:
-                                  call: sys.log
-                                  args:
-                                    text: '${"Exceeded " + string(max_poll_errors) + " consecutive Dataflow poll errors while polling tier=" + job.tier + " jobId=" + job.jobId + ". Cancellation outcomes: " + json.encode_to_string(poll_cancel_outcomes)}'
-                                    severity: ERROR
-                              - raise_poll_abort:
-                                  raise: '${"Exceeded " + string(max_poll_errors) + " consecutive Dataflow poll errors on tier=" + job.tier + " jobId=" + job.jobId + ". Cancellation outcomes: " + json.encode_to_string(poll_cancel_outcomes)}'
-                    - keep_job_after_transient_error:
+                                    jobs_to_cancel: ${poll_targets}
+                                    reason: '${"Exceeded " + string(max_poll_errors) + " consecutive poll errors on tier=" + job.tier + " jobId=" + job.jobId}'
+                    - keep_after_transient_err:
                         assign:
                           - remaining_jobs: ${list.concat(remaining_jobs, [job])}
-            - inspect_job_state:
+            - inspect_state:
                 switch:
-                  - condition: ${poll_succeeded}
+                  - condition: ${poll_ok}
                     steps:
-                      - read_current_state:
+                      - read_state:
                           assign:
-                            - current_state: '${string(default(map.get(job_status, "currentState"), ""))}'
-                      - evaluate_state:
+                            - state: '${string(default(map.get(job_status, "currentState"), ""))}'
+                      - handle_state:
                           switch:
-                            - condition: '${current_state == "JOB_STATE_DONE"}'
+                            - condition: '${state == "JOB_STATE_DONE"}'
                               steps:
                                 - mark_done:
                                     assign:
@@ -460,42 +353,27 @@ main:
                                 - log_done:
                                     call: sys.log
                                     args:
-                                      text: '${"Dataflow job completed: tier=" + job.tier + " jobId=" + job.jobId + " state=" + current_state}'
+                                      text: '${"Completed tier=" + job.tier + " jobId=" + job.jobId + " state=" + state}'
                                       severity: INFO
-                            - condition: '${current_state == "JOB_STATE_FAILED" or current_state == "JOB_STATE_CANCELLED" or current_state == "JOB_STATE_UPDATED" or current_state == "JOB_STATE_DRAINED" or current_state == "JOB_STATE_STOPPED"}'
+                            - condition: '${state == "JOB_STATE_FAILED" or state == "JOB_STATE_CANCELLED" or state == "JOB_STATE_UPDATED" or state == "JOB_STATE_DRAINED" or state == "JOB_STATE_STOPPED"}'
                               steps:
-                                - log_terminal_failure:
-                                    call: sys.log
-                                    args:
-                                      text: '${"Dataflow job failed early: tier=" + job.tier + " jobId=" + job.jobId + " state=" + current_state + ". Attempting to cancel remaining active siblings."}'
-                                      severity: ERROR
-                                - collect_siblings:
-                                    call: collect_other_active_jobs
+                                - list_siblings:
+                                    call: other_active_jobs
                                     args:
                                       active_jobs: ${active_jobs}
                                       done_job_ids: ${done_job_ids}
                                       exclude_job_id: ${job.jobId}
                                     result: sibling_jobs
-                                - cancel_siblings:
-                                    call: cancel_active_jobs
+                                - fail_terminal:
+                                    call: abort_and_cancel
                                     args:
                                       project_id: ${project_id}
                                       location: ${location}
                                       jobs_to_cancel: ${sibling_jobs}
-                                    result: cancel_outcomes
-                                - raise_terminal_failure:
-                                    raise: '${"Dataflow job failed: tier=" + job.tier + " jobId=" + job.jobId + " state=" + current_state + " | Sibling cancellations: " + json.encode_to_string(cancel_outcomes)}'
+                                      reason: '${"Dataflow job failed early: tier=" + job.tier + " jobId=" + job.jobId + " state=" + state}'
                             - condition: true
-                              steps:
-                                - log_running:
-                                    call: sys.log
-                                    args:
-                                      text: '${"Dataflow job active: tier=" + job.tier + " jobId=" + job.jobId + " state=" + current_state}'
-                                      severity: INFO
-                                - keep_active_job:
-                                    assign:
-                                      - remaining_jobs: ${list.concat(remaining_jobs, [job])}
-
+                              assign:
+                                - remaining_jobs: ${list.concat(remaining_jobs, [job])}
     - update_active_jobs:
         assign:
           - active_jobs: ${remaining_jobs}
@@ -509,59 +387,27 @@ main:
                     seconds: ${poll_interval_seconds}
               - repeat_poll:
                   next: poll_loop
-        next: run_load_and_publish
 
-    # Step 3: Validate exports, load BigQuery tables, update _latest views, and write receipts.
+    # Step 3: Validate exports, load BigQuery, update _latest views, and publish receipts.
     - run_load_and_publish:
-        assign:
-          - load_args:
-              - "-cp"
-              - "/template/*"
-              - "org.datacommons.export.SnapshotHelperMain"
-              - "load-and-publish"
-              - '${"--srcGcsPrefix=" + snapshot_gcs_prefix}'
-              - '${"--snapshotId=" + snapshot_id}'
-              - '${"--destBqLocation=" + dest_bq_location}'
-          - published_pointer_gcs: null
-    - append_bq_dest_args:
-        switch:
-          - condition: ${not skip_bq_load}
-            assign:
-              - load_args: ${list.concat(load_args, ["--destBqProjectId=" + dest_bq_project_id, "--destBqDatasetPrefix=" + dest_bq_dataset_prefix])}
-    - append_load_tables:
-        switch:
-          - condition: ${resolved_tables != ""}
-            assign:
-              - load_args: ${list.concat(load_args, ["--tables=" + resolved_tables])}
-    - append_skip_bq_load:
-        switch:
-          - condition: ${skip_bq_load}
-            assign:
-              - load_args: ${list.concat(load_args, ["--skipBqLoad"])}
-    - append_skip_publish:
-        switch:
-          - condition: ${skip_publish}
-            assign:
-              - load_args: ${list.concat(load_args, ["--skipPublish"])}
-    - append_latest_pointer_arg:
-        switch:
-          - condition: ${not skip_bq_load and not skip_publish}
-            assign:
-              - load_args: ${list.concat(load_args, ["--latestPointerGcs=" + latest_pointer_gcs])}
-              - published_pointer_gcs: ${latest_pointer_gcs}
-
-    - execute_load_job:
         call: googleapis.run.v2.projects.locations.jobs.run
         args:
           name: ${helper_job_resource}
           body:
             overrides:
               containerOverrides:
-                - args: ${load_args}
-          connector_params:
-            timeout: 14400
-        result: load_job_resp
-
+                - args:
+                    - "-cp"
+                    - "/template/*"
+                    - "org.datacommons.export.SnapshotHelperMain"
+                    - "load-and-publish"
+                    - '${"--srcGcsPrefix=" + snapshot_gcs_prefix}'
+                    - '${"--snapshotId=" + snapshot_id}'
+                    - '${"--destBqProjectId=" + dest_bq_project_id}'
+                    - '${"--destBqDatasetPrefix=" + dest_bq_dataset_prefix}'
+                    - '${"--destBqLocation=" + dest_bq_location}'
+                    - '${"--latestPointerGcs=" + latest_pointer_uri}'
+          connector_params: {timeout: 14400}
     - return_success:
         return:
           status: "SUCCESS"
@@ -569,9 +415,7 @@ main:
           snapshotTimeUtc: ${snapshot_time_utc}
           snapshotGcsPrefix: ${snapshot_gcs_prefix}
           dataflowJobs: ${launched_jobs}
-          skipBqLoad: ${skip_bq_load}
-          skipPublish: ${skip_publish}
-          latestPointerGcs: ${published_pointer_gcs}
+          latestPointerGcs: ${latest_pointer_uri}
 
 strip_trailing_slashes:
   params: [value]
@@ -580,7 +424,7 @@ strip_trailing_slashes:
         switch:
           - condition: '${len(value) > 0 and text.substring(value, len(value) - 1, len(value)) == "/"}'
             assign:
-              - value: ${text.substring(value, 0, len(value) - 1)}
+              - value: '${text.substring(value, 0, len(value) - 1)}'
             next: check_slash
     - done:
         return: ${value}
@@ -597,27 +441,23 @@ read_gcs_json:
           - no_scheme: ${text.substring(gcs_uri, 5, len(gcs_uri))}
           - uri_parts: ${text.split(no_scheme, "/")}
           - bucket: ${uri_parts[0]}
-    - validate_object:
+    - validate_bucket:
         switch:
           - condition: '${bucket == "" or len(uri_parts) < 2}'
             raise: '${"Incomplete GCS URI: " + gcs_uri}'
-    - build_url:
+    - build_object_name:
         assign:
           - object_name: ${text.substring(no_scheme, len(bucket) + 1, len(no_scheme))}
     - validate_object_name:
         switch:
           - condition: '${object_name == ""}'
             raise: '${"Incomplete GCS URI: " + gcs_uri}'
-    - assemble_media_url:
-        assign:
-          - media_url: '${"https://storage.googleapis.com/storage/v1/b/" + text.url_encode(bucket) + "/o/" + text.url_encode(object_name) + "?alt=media"}'
     - fetch_object:
         try:
           call: http.get
           args:
-            url: ${media_url}
-            auth:
-              type: OAuth2
+            url: '${"https://storage.googleapis.com/storage/v1/b/" + text.url_encode(bucket) + "/o/" + text.url_encode(object_name) + "?alt=media"}'
+            auth: {type: OAuth2}
           result: http_resp
         except:
           as: http_err
@@ -626,7 +466,7 @@ read_gcs_json:
                 switch:
                   - condition: ${allow_not_found and default(map.get(http_err, "code"), 0) == 404}
                     return: null
-            - rethrow_http_err:
+            - rethrow_err:
                 raise: '${"Failed to read " + gcs_uri + ": " + json.encode_to_string(http_err)}'
     - decode_body:
         switch:
@@ -635,148 +475,11 @@ read_gcs_json:
           - condition: true
             return: ${http_resp.body}
 
-build_export_tiers:
-  params: [tables, exclude_tables]
-  steps:
-    - parse_excludes:
-        assign:
-          - exclude_set: {}
-          - extra_excludes: []
-    - collect_excludes:
-        for:
-          value: raw_item
-          in: ${text.split(exclude_tables, ",")}
-          steps:
-            - clean_exclude:
-                assign:
-                  - item: ${text.replace_all(raw_item, " ", "")}
-                  - item_lc: ${text.to_lower(item)}
-            - record_exclude:
-                switch:
-                  - condition: '${item != "" and default(map.get(exclude_set, item_lc), false) == false}'
-                    steps:
-                      - add_to_exclude_set:
-                          assign:
-                            - exclude_set[item_lc]: true
-                      - add_extra_if_not_dedicated:
-                          switch:
-                            - condition: '${item_lc != "observation" and item_lc != "timeseries"}'
-                              assign:
-                                - extra_excludes: ${list.concat(extra_excludes, [item])}
-    - custom_or_tiered:
-        switch:
-          - condition: '${tables != ""}'
-            steps:
-              - init_custom:
-                  assign:
-                    - custom_items: []
-                    - custom_seen: {}
-              - filter_custom:
-                  for:
-                    value: raw_table
-                    in: ${text.split(tables, ",")}
-                    steps:
-                      - clean_table:
-                          assign:
-                            - tbl: ${text.replace_all(raw_table, " ", "")}
-                            - tbl_lc: ${text.to_lower(tbl)}
-                      - keep_table:
-                          switch:
-                            - condition: '${tbl != "" and default(map.get(exclude_set, tbl_lc), false) == false and default(map.get(custom_seen, tbl_lc), false) == false}'
-                              assign:
-                                - custom_seen[tbl_lc]: true
-                                - custom_items: ${list.concat(custom_items, [tbl])}
-              - fail_if_empty_custom:
-                  switch:
-                    - condition: ${len(custom_items) == 0}
-                      raise: '${"No tables remaining after applying excludeTables=" + exclude_tables + " to tables=" + tables}'
-              - join_custom:
-                  call: join_csv
-                  args:
-                    items: ${custom_items}
-                  result: custom_csv
-              - return_custom:
-                  return:
-                    resolvedTables: ${custom_csv}
-                    tiers:
-                      - tier: "custom"
-                        maxWorkers: 32
-                        tables: ${custom_csv}
-                        excludeTables: ""
-    - build_default_tiers:
-        assign:
-          - tiers: []
-          - tier3_excludes: ${list.concat(["Observation", "TimeSeries"], extra_excludes)}
-    - join_tier3_excludes:
-        call: join_csv
-        args:
-          items: ${tier3_excludes}
-        result: tier3_excludes_csv
-    - maybe_add_observation_tier:
-        switch:
-          - condition: '${default(map.get(exclude_set, "observation"), false) == false}'
-            steps:
-              - make_observation_tier:
-                  assign:
-                    - observation_tier:
-                        tier: "observation"
-                        maxWorkers: 90
-                        tables: "Observation"
-                        excludeTables: ""
-                    - tiers: ${list.concat(tiers, [observation_tier])}
-    - maybe_add_timeseries_tier:
-        switch:
-          - condition: '${default(map.get(exclude_set, "timeseries"), false) == false}'
-            steps:
-              - make_timeseries_tier:
-                  assign:
-                    - timeseries_tier:
-                        tier: "timeseries"
-                        maxWorkers: 32
-                        tables: "TimeSeries"
-                        excludeTables: ""
-                    - tiers: ${list.concat(tiers, [timeseries_tier])}
-    - add_other_tier:
-        assign:
-          - other_tier:
-              tier: "other"
-              maxWorkers: 16
-              tables: ""
-              excludeTables: ${tier3_excludes_csv}
-          - tiers: ${list.concat(tiers, [other_tier])}
-    - return_default_tiers:
-        return:
-          resolvedTables: ""
-          tiers: ${tiers}
-
-join_csv:
-  params: [items]
-  steps:
-    - init:
-        assign:
-          - out: ""
-    - loop:
-        for:
-          value: item
-          in: ${items}
-          steps:
-            - append:
-                switch:
-                  - condition: ${out == ""}
-                    assign:
-                      - out: ${item}
-                  - condition: true
-                    assign:
-                      - out: ${out + "," + item}
-    - done:
-        return: ${out}
-
-collect_other_active_jobs:
+other_active_jobs:
   params: [active_jobs, done_job_ids, exclude_job_id]
   steps:
     - init:
-        assign:
-          - result: []
+        assign: [{result: []}]
     - loop:
         for:
           value: candidate
@@ -786,16 +489,20 @@ collect_other_active_jobs:
                 switch:
                   - condition: '${candidate.jobId != exclude_job_id and default(map.get(done_job_ids, candidate.jobId), false) == false}'
                     assign:
-                      - result: ${list.concat(result, [candidate])}
+                      - result: '${list.concat(result, [candidate])}'
     - done:
         return: ${result}
 
-cancel_active_jobs:
-  params: [project_id, location, jobs_to_cancel]
+abort_and_cancel:
+  params: [project_id, location, jobs_to_cancel, reason]
   steps:
-    - init:
-        assign:
-          - results: []
+    - log_reason:
+        call: sys.log
+        args:
+          text: '${reason + ". Cancelling active sibling job(s): " + json.encode_to_string(jobs_to_cancel)}'
+          severity: ERROR
+    - init_outcomes:
+        assign: [{outcomes: []}]
     - cancel_loop:
         for:
           value: sibling
@@ -810,26 +517,25 @@ cancel_active_jobs:
                           projectId: ${project_id}
                           location: ${location}
                           jobId: ${sibling.jobId}
-                          body:
-                            requestedState: "JOB_STATE_CANCELLED"
-                    - log_cancel_ok:
+                          body: {requestedState: "JOB_STATE_CANCELLED"}
+                    - log_ok:
                         call: sys.log
                         args:
-                          text: '${"Requested cancellation for sibling Dataflow job tier=" + sibling.tier + " jobId=" + sibling.jobId}'
+                          text: '${"Cancelled sibling tier=" + sibling.tier + " jobId=" + sibling.jobId}'
                           severity: INFO
                     - record_ok:
                         assign:
-                          - results: ${list.concat(results, [sibling.tier + ":" + sibling.jobId + "=CANCEL_REQUESTED"])}
+                          - outcomes: '${list.concat(outcomes, [sibling.tier + ":" + sibling.jobId + "=CANCEL_REQUESTED"])}'
                 except:
                   as: cancel_err
                   steps:
-                    - log_cancel_fail:
+                    - log_fail:
                         call: sys.log
                         args:
-                          text: '${"Failed to cancel sibling Dataflow job tier=" + sibling.tier + " jobId=" + sibling.jobId + ": " + json.encode_to_string(cancel_err)}'
+                          text: '${"Failed to cancel sibling tier=" + sibling.tier + " jobId=" + sibling.jobId + ": " + json.encode_to_string(cancel_err)}'
                           severity: ERROR
                     - record_fail:
                         assign:
-                          - results: ${list.concat(results, [sibling.tier + ":" + sibling.jobId + "=CANCEL_FAILED"])}
-    - done:
-        return: ${results}
+                          - outcomes: '${list.concat(outcomes, [sibling.tier + ":" + sibling.jobId + "=CANCEL_FAILED"])}'
+    - fail:
+        raise: '${reason + " | Sibling cancellations: " + json.encode_to_string(outcomes)}'
