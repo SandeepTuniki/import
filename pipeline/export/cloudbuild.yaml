@@ -7,6 +7,24 @@
 #     --substitutions=_VERSION=<version>,_TEMPLATE_BUCKET=<bucket>,_IMAGE_GCR_PATH=<image_path> .
 
 steps:
+  # 0. Fail fast when required substitutions are omitted.
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -e
+        if [ -n "${_VERSION}" ] && [ -n "${_TEMPLATE_BUCKET}" ] && [ -n "${_IMAGE_GCR_PATH}" ]; then
+          exit 0
+        fi
+        echo "Error: missing required Cloud Build substitution(s):" >&2
+        if [ -z "${_VERSION}" ]; then echo "  - _VERSION (set explicitly when not using a Git trigger)" >&2; fi
+        if [ -z "${_TEMPLATE_BUCKET}" ]; then echo "  - _TEMPLATE_BUCKET" >&2; fi
+        if [ -z "${_IMAGE_GCR_PATH}" ]; then echo "  - _IMAGE_GCR_PATH" >&2; fi
+        echo "Usage: gcloud builds submit --config pipeline/export/cloudbuild.yaml --substitutions=_VERSION=<version>,_TEMPLATE_BUCKET=<bucket>,_IMAGE_GCR_PATH=<image_path> ." >&2
+        exit 1
+    id: 'validate-substitutions'
+
   # 1. Build the shaded JAR with Maven.
   - name: 'maven:3.9-eclipse-temurin-17'
     entrypoint: 'mvn'
@@ -76,5 +94,5 @@ options:
 substitutions:
   _VERSION: "$SHORT_SHA"
   _TAG: ""
-  _TEMPLATE_BUCKET: "your-template-bucket"
-  _IMAGE_GCR_PATH: "us-docker.pkg.dev/your-project/your-repo/spanner-export"
+  _TEMPLATE_BUCKET: ""
+  _IMAGE_GCR_PATH: ""
